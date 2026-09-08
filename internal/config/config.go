@@ -65,6 +65,10 @@ type Config struct {
 	LogLevel        string
 	ShutdownTimeout time.Duration
 
+	// Host resource metrics (procfs).
+	NodeMetrics bool
+	ProcRoot    string
+
 	// MemoryLimitMB is the detected cgroup budget that derived defaults came
 	// from. Reported at startup so an operator can see what the agent sized
 	// itself against.
@@ -118,6 +122,9 @@ func Parse(args []string) (*Config, error) {
 		listen   = fs.String("listen", "0.0.0.0:8080", "Address for /healthz and /metrics")
 		logLevel = fs.String("log-level", "info", "Log level: debug, info, warn, error")
 		shutdown = fs.Duration("shutdown-timeout", 15*time.Second, "Bound on each graceful shutdown stage")
+
+		nodeMetrics = fs.Bool("node-metrics", true, "Expose host node_resources_* metrics from procfs")
+		procRoot    = fs.String("proc-root", "/proc", "Procfs root for host metrics (use /host/proc with a bind mount)")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -138,6 +145,8 @@ func Parse(args []string) (*Config, error) {
 		"listen":                   "HTTP_LISTEN",
 		"log-level":                "LOG_LEVEL",
 		"client-address":           "CLIENT_ADDRESS",
+		"node-metrics":             "NODE_METRICS",
+		"proc-root":                "PROC_ROOT",
 	}); err != nil {
 		return nil, err
 	}
@@ -172,6 +181,8 @@ func Parse(args []string) (*Config, error) {
 		Listen:              strings.TrimSpace(*listen),
 		LogLevel:            *logLevel,
 		ShutdownTimeout:     *shutdown,
+		NodeMetrics:         *nodeMetrics,
+		ProcRoot:            strings.TrimSpace(*procRoot),
 		MemoryLimitMB:       memMB,
 	}
 
@@ -238,6 +249,12 @@ func (c *Config) finalize() error {
 	}
 	if c.WALMaxMB > 0 && c.WALDir == "" {
 		c.WALDir = filepath.Join(filepath.Dir(c.CursorPath), "wal")
+	}
+	if c.ProcRoot == "" {
+		return errors.New("--proc-root must not be empty")
+	}
+	if !filepath.IsAbs(c.ProcRoot) {
+		return fmt.Errorf("--proc-root %q must be an absolute path", c.ProcRoot)
 	}
 
 	if c.AllowlistSource != "" {

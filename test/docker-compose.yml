@@ -1,0 +1,89 @@
+# Local test stack: ClickHouse, a log spewer, and the agent.
+#
+# Prefer `make test-up`, which runs test/test-stack.sh with plain docker run
+# (no compose bridge network — works when iptables/DOCKER-FORWARD is broken).
+# This file is kept as a readable reference for the same layout.
+
+name: kive-node-agent-test
+
+services:
+  certs:
+    image: alpine/openssl:latest
+    network_mode: none
+    volumes:
+      - test-certs:/certs
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ -f /certs/server.crt ]; then exit 0; fi
+        openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+          -subj "/CN=clickhouse" \
+          -addext "subjectAltName=DNS:clickhouse,DNS:localhost,IP:127.0.0.1" \
+          -keyout /certs/server.key -out /certs/server.crt
+        chmod 0644 /certs/server.key /certs/server.crt
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    network_mode: host
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    volumes:
+      - test-certs:/etc/clickhouse-server/certs:ro
+      - ./smoke/clickhouse-tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro
+      - ./smoke/clickhouse-users.xml:/etc/clickhouse-server/users.d/test.xml:ro
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  spewer:
+    image: alpine:3.20
+    container_name: kive_test_spewer
+    network_mode: none
+    restart: unless-stopped
+    labels:
+      kive.bucket: test
+      kive.job: spewer
+      kive.allocation: test-alloc
+    volumes:
+      - ./smoke/spewer.sh:/spewer.sh:ro
+      - spewer-state:/state
+    entrypoint: ["/bin/sh", "/spewer.sh"]
+    logging:
+      driver: local
+      options: { max-size: "10m", max-file: "3" }
+
+  agent:
+    image: kive-node-agent:test
+    network_mode: host
+    pid: host
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./smoke/clickhouse_password:/secrets/clickhouse_password:ro
+      - agent-data:/data
+    user: "0:0"
+    mem_limit: 256m
+    memswap_limit: 256m
+    environment:
+      GOMEMLIMIT: 204MiB
+      GOMAXPROCS: "1"
+    command:
+      - --clickhouse-addr=127.0.0.1:8443
+      - --clickhouse-insecure-skip-verify
+      - --listen=0.0.0.0:8080
+      - --container-allowlist=^/docker/kive_test_
+      - --batch-timeout=500ms
+      - --log-level=debug
+
+volumes:
+  test-certs:
+  spewer-state:
+  agent-data:

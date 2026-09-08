@@ -4,7 +4,7 @@ LDFLAGS := -s -w \
   -X github.com/kive-sh/kive_node_agent/internal/version.Version=$(VERSION) \
   -X github.com/kive-sh/kive_node_agent/internal/version.Commit=$(COMMIT)
 
-.PHONY: all build test race vet lint fmt tidy image integration smoke smoke-down clean
+.PHONY: all build test race vet lint fmt tidy image integration smoke smoke-down test-up test-down test-integration clean
 
 all: vet test build
 
@@ -37,6 +37,18 @@ image:
 # Skipped unless KIVE_TEST_CLICKHOUSE_ADDR points at a server.
 integration:
 	go test -tags integration ./test/integration/...
+
+# Local test stack (ClickHouse + spewer + agent). Stays up until torn down.
+# Uses plain docker run so broken bridge/iptables never blocks startup.
+test-up:
+	sh test/test-stack.sh up
+
+test-down:
+	sh test/test-stack.sh down -v
+
+# Runs integration tests against the local test stack. Start it with test-up first.
+test-integration:
+	KIVE_TEST_CLICKHOUSE_ADDR=127.0.0.1:8123 go test -tags integration ./test/integration/...
 
 # End-to-end check against a real ClickHouse and a log-spewing container.
 smoke:

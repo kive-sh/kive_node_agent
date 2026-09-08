@@ -15,6 +15,7 @@ services:
     # Host networking so the worker IP written to client.address is the address
     # ClickHouse and Prometheus actually reach.
     network_mode: host
+    pid: host
     restart: unless-stopped
     init: true
     user: "0:0"

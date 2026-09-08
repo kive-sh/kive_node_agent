@@ -25,6 +25,7 @@ import (
 	"github.com/kive-sh/kive_node_agent/internal/enrich"
 	"github.com/kive-sh/kive_node_agent/internal/logging"
 	"github.com/kive-sh/kive_node_agent/internal/metrics"
+	"github.com/kive-sh/kive_node_agent/internal/nodemetrics"
 	"github.com/kive-sh/kive_node_agent/internal/status"
 	"github.com/kive-sh/kive_node_agent/internal/version"
 	"github.com/kive-sh/kive_node_agent/internal/wal"
@@ -67,12 +68,19 @@ func run(args []string) error {
 		"wal_dir", cfg.WALDir,
 		"wal_max_mb", cfg.WALMaxMB,
 		"worst_case_buffer_mb", cfg.WorstCaseBufferBytes()/(1024*1024),
+		"node_metrics", cfg.NodeMetrics,
+		"proc_root", cfg.ProcRoot,
 	)
 	warnIfBuffersExceedBudget(cfg, log)
 
 	m := metrics.New()
 	if err := m.RegisterDroppedLogRecords(func() float64 { return float64(handler.Dropped()) }); err != nil {
 		return err
+	}
+	if cfg.NodeMetrics {
+		if err := nodemetrics.Register(m.Registry, cfg.ProcRoot, log); err != nil {
+			return err
+		}
 	}
 
 	// The HTTP surface comes up first and reports 503, so a scraper or an

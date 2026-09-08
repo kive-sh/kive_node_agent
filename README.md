@@ -113,6 +113,8 @@ including the Go and process collectors so heap can be compared against
 `GOMEMLIMIT`. `/healthz` returns 200 once Docker, the schema check and
 ClickHouse are all good, and 503 otherwise.
 
+### Agent pipeline (`kive_node_agent_*`)
+
 Agent series are prefixed `kive_node_agent_` and carry **no per-container
 labels**.
 
@@ -133,11 +135,30 @@ than its budget allows and you are not seeing all of it.
 Gauges: `tails`, `containers_unsupported`, `catchup`, `write_queue_length`,
 `write_queue_capacity`, `write_queue_blocked`, `write_stalled_seconds`,
 `cursors`, `docker_up`, `clickhouse_up`, `wal_bytes`, `wal_capacity_bytes`,
-`wal_records`, `wal_full`, `build_info`.
+`wal_records`, `wal_full`, `build_info`, `node_metrics_up`.
 
 Histogram: `write_duration_seconds`.
 
 Plus `kive_log_errors_total{source_bucket, source_job}`.
+
+### Host resources (`node_resources_*`)
+
+With `--node-metrics` (default), the agent reads the **host** procfs and emits
+Coroot-compatible node resource series for existing kive dashboards and alerts:
+
+- `node_resources_cpu_usage_seconds_total{mode}` — `user`, `nice`, `system`,
+  `idle`, `iowait`, `irq`, `softirq`, `steal`
+- `node_resources_cpu_logical_cores`
+- `node_resources_memory_{total,free,available,cached}_bytes`
+- `node_resources_disk_{reads,writes,read_bytes,written_bytes,read_time_seconds,write_time_seconds,io_time_seconds}_total{device}`
+
+Host metrics require the container to see the worker's `/proc`. Use **`pid:
+host`** (recommended) or bind-mount `/proc:/host/proc:ro` with
+`--proc-root=/host/proc`. Without that, the collector reports
+`kive_node_agent_node_metrics_up=0` and the values reflect the container
+namespace instead of the worker.
+
+No privileged mode or cgroup mounts are needed for node-level metrics.
 
 ## Configuration
 
@@ -164,6 +185,8 @@ anything starts, so a bad value is an immediate non-zero exit.
 | `--wal-max-mb` | `512` | `0` disables the WAL |
 | `--resync-interval` | `60s` | heals gaps in the Docker event stream |
 | `--shutdown-timeout` | `15s` | |
+| `--node-metrics` | `true` | expose host `node_resources_*` from procfs |
+| `--proc-root` | `/proc` | procfs root; use `/host/proc` with a bind mount |
 
 Connections use the worker IP with `ServerName` unset, because kive issues
 certificates carrying IP SANs.
@@ -194,8 +217,30 @@ make race              # the real gate: the pipeline is entirely concurrent
 make build
 make image
 make integration       # needs KIVE_TEST_CLICKHOUSE_ADDR, otherwise skipped
+make test-up           # ClickHouse + spewer + agent for local testing
+make test-integration  # integration tests against the test stack
 make smoke             # agent + log spewer + real ClickHouse over TLS
 ```
+
+`make test-up` builds the agent image on the host, then starts ClickHouse on
+the host at `8123`/`8443`, the agent at `8080`, and a labelled log spewer.
+The stack uses **host networking** and starts via plain `docker run` (not
+compose bridge networks), so it works when Docker iptables/`DOCKER-FORWARD`
+is broken on Fedora/nftables hosts. On a host where the build container has no
+DNS, build the image separately first:
+
+```sh
+docker build --network=host -t kive-node-agent:test .
+make test-up
+```
+Query recent rows with:
+
+```sh
+curl -sk 'https://default:smoketest@127.0.0.1:8443/' --data-binary \
+  'SELECT Timestamp, Job, Body FROM kive.logs ORDER BY Timestamp DESC LIMIT 10'
+```
+
+Stop the stack with `make test-down`.
 
 `make smoke` builds the agent image itself. On a host whose build container has
 no DNS, build the image separately and the compose run will reuse it:

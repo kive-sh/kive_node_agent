@@ -61,6 +61,12 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.HostName == "" {
 		t.Error("host.name should be populated")
 	}
+	if !cfg.NodeMetrics {
+		t.Error("node metrics should default on")
+	}
+	if cfg.ProcRoot != "/proc" {
+		t.Errorf("proc root = %q, want /proc", cfg.ProcRoot)
+	}
 }
 
 func TestClickHouseAddrIsRequired(t *testing.T) {
@@ -405,5 +411,25 @@ func TestWorstCaseBufferBytesGrowsWithTheLineCap(t *testing.T) {
 	}
 	if large.WorstCaseBufferBytes() <= int64(large.MemoryLimitMB)*1024*1024 {
 		t.Error("a 1 MiB line cap should exceed the budget; the warning would never fire")
+	}
+}
+
+func TestProcRootMustBeAbsolute(t *testing.T) {
+	_, err := Parse(baseArgs(t, "--proc-root=relative/proc"))
+	if err == nil {
+		t.Fatal("relative proc root should be rejected")
+	}
+	if !strings.Contains(err.Error(), "proc-root") {
+		t.Errorf("error should name proc-root, got: %v", err)
+	}
+}
+
+func TestNodeMetricsCanBeDisabled(t *testing.T) {
+	cfg, err := Parse(baseArgs(t, "--node-metrics=false"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.NodeMetrics {
+		t.Fatal("node metrics should be off when disabled")
 	}
 }
