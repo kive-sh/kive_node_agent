@@ -179,7 +179,8 @@ resource series:
 - `container_info{container_id,image,systemd_triggered_by,systemd_type}` — gauge
   `1` when the container is running and has an image; systemd labels are empty
   for Docker jobs
-- `container_restarts_total` — Docker inspect `RestartCount`
+- `container_restarts_total` — cumulative restarts detected from Docker
+  `RestartCount` and forward moves of `State.StartedAt` (covers manual restarts)
 
 On cgroup v2 hosts, PSI counters are also emitted:
 `container_resources_{cpu,memory,io}_pressure_waiting_seconds_total{kind=some|full}`.

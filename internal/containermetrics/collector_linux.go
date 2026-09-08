@@ -26,6 +26,7 @@ type Collector struct {
 	cgroupRoot  string
 	selfID      string
 	taskstats   *taskstatsReader
+	restarts    *restartTracker
 	log         *slog.Logger
 	scrapeTimeout time.Duration
 }
@@ -39,6 +40,7 @@ func NewCollector(cli *client.Client, allowlist *regexp.Regexp, procRoot, cgroup
 		cgroupRoot:    cgroupRoot,
 		selfID:        dockerutil.SelfContainerID(),
 		taskstats:     newTaskstatsReader(log),
+		restarts:      newRestartTracker(),
 		log:           log,
 		scrapeTimeout: 10 * time.Second,
 	}
@@ -93,13 +95,20 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 }
 
 func (c *Collector) collectContainer(ch chan<- prometheus.Metric, t containerTarget) bool {
+	id := t.ResourceID
+
+	if t.Image != "" {
+		ch <- prometheus.MustNewConstMetric(containerInfo, prometheus.GaugeValue, 1, id, t.Image, "", "")
+	}
+	restarts := c.restarts.observe(id, t.StartedAt, t.RestartCount)
+	ch <- prometheus.MustNewConstMetric(containerRestarts, prometheus.CounterValue, float64(restarts), id)
+
 	cg, err := readCgroupPaths(c.procRoot, c.cgroupRoot, t.PID)
 	if err != nil {
 		c.log.Debug("cgroup read failed", "container_id", t.ResourceID, "pid", t.PID, "err", err)
 		return false
 	}
 
-	id := t.ResourceID
 	var collected bool
 
 	if cg.unified() {
@@ -116,11 +125,6 @@ func (c *Collector) collectContainer(ch chan<- prometheus.Metric, t containerTar
 	if delays.BlkDelaySeconds > 0 {
 		ch <- prometheus.MustNewConstMetric(containerDiskDelay, prometheus.CounterValue, delays.BlkDelaySeconds, id)
 	}
-
-	if t.Image != "" {
-		ch <- prometheus.MustNewConstMetric(containerInfo, prometheus.GaugeValue, 1, id, t.Image, "", "")
-	}
-	ch <- prometheus.MustNewConstMetric(containerRestarts, prometheus.CounterValue, float64(t.RestartCount), id)
 
 	return collected
 }

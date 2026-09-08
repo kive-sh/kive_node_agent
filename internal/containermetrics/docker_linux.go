@@ -23,6 +23,7 @@ type containerTarget struct {
 	ResourceID   string
 	PID          int
 	Image        string
+	StartedAt    string
 	RestartCount uint64
 }
 
@@ -60,10 +61,15 @@ func listContainers(ctx context.Context, cli *client.Client, allowlist *regexp.R
 		if insp.Config != nil {
 			image = insp.Config.Image
 		}
+		startedAt := ""
+		if insp.State != nil {
+			startedAt = insp.State.StartedAt
+		}
 		out = append(out, containerTarget{
 			ResourceID:   rid,
 			PID:          insp.State.Pid,
 			Image:        image,
+			StartedAt:    startedAt,
 			RestartCount: uint64(insp.RestartCount),
 		})
 	}
