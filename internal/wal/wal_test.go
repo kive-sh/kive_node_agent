@@ -357,6 +357,113 @@ func TestOversizedBlockIsSplitIntoBoundedFrames(t *testing.T) {
 	_ = buf
 }
 
+// The split point is chosen from the length of each body, but JSON escaping can
+// make the encoded payload six times that: every control byte becomes \u00XX.
+// A frame built from an estimate that undershot would carry a payload length the
+// reader rejects, and because reads only move forward, that would strand every
+// block written after it.
+func TestSplitSurvivesBodiesThatEscapeIntoSixTimesTheirLength(t *testing.T) {
+	l, dir := openTestLog(t, 1<<30)
+	l.segmentSize = 1 << 30
+	defer func() { _ = l.Close() }()
+
+	ts := time.Now()
+	// 1 MiB of control characters by the estimate, ~6 MiB once escaped, so the
+	// estimate says one frame and the truth needs two.
+	body := strings.Repeat("\x01", 16<<10)
+	lines := make([]dockerlogs.Line, 0, 64)
+	for i := 0; i < 64; i++ {
+		lines = append(lines, testLine("svc", body+strconv.Itoa(i), ts))
+	}
+	if err := l.Append(Block{Lines: lines}); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(segmentPath(dir, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for off := 0; off+blockHeaderSize <= len(data); {
+		h, ok := parseHeader(data[off:])
+		if !ok {
+			t.Fatalf("frame at %d does not parse; the reader would stop here and strand the rest", off)
+		}
+		off += h.frameLen()
+	}
+
+	var replayed int
+	for l.Records() > 0 {
+		block, ok, err := l.PeekBlock()
+		if err != nil || !ok {
+			t.Fatalf("PeekBlock = %v, %v", ok, err)
+		}
+		replayed += len(block.Lines)
+		if err := l.AckBlock(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if replayed != 64 {
+		t.Fatalf("replayed %d lines, want 64", replayed)
+	}
+}
+
+// A single line can be longer than a frame is allowed to be: --max-line-bytes
+// has no upper bound, and escaping multiplies it again. Storing it as one
+// unreadable frame would cost the whole spool behind it, so the body is clipped
+// to fit instead.
+func TestASingleLineTooLargeForAFrameIsClippedNotStranded(t *testing.T) {
+	l, dir := openTestLog(t, 1<<30)
+	l.segmentSize = 1 << 30
+	defer func() { _ = l.Close() }()
+
+	ts := time.Now()
+	huge := strings.Repeat("\x02", 12<<20)
+	if err := l.Append(Block{Lines: []dockerlogs.Line{
+		testLine("svc", huge, ts),
+		testLine("svc", "after the huge one", ts.Add(time.Millisecond)),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(segmentPath(dir, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for off := 0; off+blockHeaderSize <= len(data); {
+		h, ok := parseHeader(data[off:])
+		if !ok {
+			t.Fatalf("frame at %d does not parse", off)
+		}
+		off += h.frameLen()
+	}
+
+	var bodies []string
+	for l.Records() > 0 {
+		block, ok, err := l.PeekBlock()
+		if err != nil || !ok {
+			t.Fatalf("PeekBlock = %v, %v", ok, err)
+		}
+		for _, line := range block.Lines {
+			bodies = append(bodies, line.Body)
+		}
+		if err := l.AckBlock(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if len(bodies) != 2 {
+		t.Fatalf("replayed %d lines, want 2", len(bodies))
+	}
+	if len(bodies[0]) == 0 || len(bodies[0]) >= len(huge) {
+		t.Fatalf("clipped body is %d bytes, want something shorter than %d and not empty",
+			len(bodies[0]), len(huge))
+	}
+	// The line after it is the one that would have been lost.
+	if bodies[1] != "after the huge one" {
+		t.Fatalf("second body = %q", bodies[1])
+	}
+}
+
 // Acking used to rescan and decode every live segment, which made replay
 // quadratic and allocated the whole spool. The counts must be maintained by
 // arithmetic instead.

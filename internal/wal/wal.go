@@ -470,36 +470,91 @@ type encoder struct {
 	recs  []recordEntry
 }
 
-// encodeChunks splits lines into frames whose uncompressed payload stays under
+// errTooLarge reports a payload that came out over maxBlockPayload. It is a
+// signal to split further, not a failure.
+var errTooLarge = errors.New("wal: block payload exceeds the frame bound")
+
+// encodeChunks splits lines into frames whose payload stays under
 // maxBlockPayload and returns them in order.
+//
+// The split point is picked from body lengths, then checked against what the
+// encoder actually produced, because the estimate can undershoot badly: JSON
+// escaping turns one control byte into the six of \u00XX, so a chunk measured at
+// the bound can encode to six times it. A frame over the bound is one the reader
+// has to reject, and since reads only move forward, that would strand every
+// block written after it.
 func (e *encoder) encodeChunks(lines []dockerlogs.Line) ([][]byte, int, error) {
 	frames := make([][]byte, 0, 1)
 	total := 0
 
 	for start := 0; start < len(lines); {
-		end := start
-		size := 0
-		for end < len(lines) {
-			// recordEntry overhead in JSON: keys, quoting, the timestamp and
-			// the hash. Generous rather than exact; it only decides where to
-			// split.
-			cost := len(lines[end].Body) + 96
-			if end > start && size+cost > maxBlockPayload {
-				break
+		end := splitPoint(lines, start)
+		for {
+			frame, records, err := e.encode(lines[start:end])
+			switch {
+			case err == nil:
+				frames = append(frames, frame)
+				total += records
+				start = end
+			case !errors.Is(err, errTooLarge):
+				return nil, 0, err
+			case end-start > 1:
+				// Halving rather than recomputing an estimate that has already
+				// been shown wrong for this data.
+				end = start + (end-start)/2
+				continue
+			default:
+				frame, records, err = e.encodeClipped(lines[start])
+				if err != nil {
+					return nil, 0, err
+				}
+				frames = append(frames, frame)
+				total += records
+				start++
 			}
-			size += cost
-			end++
+			break
 		}
-
-		frame, records, err := e.encode(lines[start:end])
-		if err != nil {
-			return nil, 0, err
-		}
-		frames = append(frames, frame)
-		total += records
-		start = end
 	}
 	return frames, total, nil
+}
+
+// splitPoint is the first guess at how many lines fit in one frame.
+func splitPoint(lines []dockerlogs.Line, start int) int {
+	size := 0
+	end := start
+	for end < len(lines) {
+		// recordEntry overhead in JSON: keys, quoting, the timestamp and the
+		// hash. It only decides where to try splitting; encodeChunks verifies.
+		cost := len(lines[end].Body) + 96
+		if end > start && size+cost > maxBlockPayload {
+			break
+		}
+		size += cost
+		end++
+	}
+	return end
+}
+
+// encodeClipped stores one line that does not fit in a frame even alone, which
+// --max-line-bytes permits and escaping can cause on its own.
+//
+// The body is halved until it fits. Losing the tail of one pathological line is
+// the cheapest outcome available here: the alternatives are refusing the append,
+// which hands the batch back to a memory queue that is already overflowing, and
+// writing a frame the reader rejects, which costs every block behind it.
+func (e *encoder) encodeClipped(line dockerlogs.Line) ([]byte, int, error) {
+	full := len(line.Body)
+	for len(line.Body) > 0 {
+		line.Body = line.Body[:len(line.Body)/2]
+		frame, records, err := e.encode([]dockerlogs.Line{line})
+		if err == nil {
+			return frame, records, nil
+		}
+		if !errors.Is(err, errTooLarge) {
+			return nil, 0, err
+		}
+	}
+	return nil, 0, fmt.Errorf("wal: cannot store a %d byte line in a %d byte frame", full, maxBlockPayload)
 }
 
 func (e *encoder) encode(lines []dockerlogs.Line) ([]byte, int, error) {
@@ -547,6 +602,12 @@ func (e *encoder) encode(lines []dockerlogs.Line) ([]byte, int, error) {
 	e.json.Truncate(e.json.Len() - 1)
 	raw := e.json.Bytes()
 
+	// Checked before compressing: the reader bounds the uncompressed length too,
+	// since that is what it has to allocate to decompress into.
+	if len(raw) > maxBlockPayload {
+		return nil, 0, errTooLarge
+	}
+
 	if bound := lz4.CompressBlockBound(len(raw)); cap(e.comp) < bound {
 		e.comp = make([]byte, bound)
 	}
@@ -556,10 +617,12 @@ func (e *encoder) encode(lines []dockerlogs.Line) ([]byte, int, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("wal: compress: %w", err)
 	}
-	if n == 0 {
-		// LZ4 reports 0 when it cannot beat the input. Store it verbatim and
-		// say so in the flags rather than inferring it from equal lengths,
-		// which a genuinely compressed payload could also produce.
+	if n == 0 || n >= len(raw) {
+		// LZ4 reports 0 when it cannot beat the input, and a bound-sized
+		// destination lets it return a result slightly larger than the input
+		// rather than giving up. Store it verbatim either way, and say so in the
+		// flags rather than inferring it from equal lengths, which a genuinely
+		// compressed payload could also produce.
 		n = copy(stored, raw)
 		flags = 0
 	}
