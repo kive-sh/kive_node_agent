@@ -246,6 +246,15 @@ not retry them forever. They are counted in `containers_unsupported`.
 
 ## Development
 
+Published container images live on GitHub Container Registry:
+
+```sh
+docker pull ghcr.io/kive-sh/kive_node_agent:latest
+```
+
+Every push to `main` publishes `latest` and a commit SHA tag. Version tags
+(`v1.2.3`) also publish `1.2.3`, `1.2`, and `1`.
+
 ```sh
 make vet test lint     # unit tests, fake Docker daemon, in-process end to end
 make race              # the real gate: the pipeline is entirely concurrent

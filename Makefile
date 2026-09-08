@@ -7,7 +7,7 @@ LDFLAGS := -s -w \
   -X github.com/kive-sh/kive_node_agent/internal/version.Version=$(VERSION) \
   -X github.com/kive-sh/kive_node_agent/internal/version.Commit=$(COMMIT)
 
-.PHONY: all build test race vet lint fmt tidy license-check image integration smoke smoke-down test-up test-down test-integration clean
+.PHONY: all build test race vet lint fmt tidy license-check image image-ghcr integration smoke smoke-down test-up test-down test-integration clean
 
 all: vet test build
 
@@ -38,6 +38,9 @@ license-check:
 
 image:
 	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) -t kive-node-agent:$(VERSION) .
+
+image-ghcr:
+	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) -t ghcr.io/kive-sh/kive_node_agent:$(VERSION) .
 
 # Schema, insert, and the Observe guided query against a real ClickHouse.
 # Skipped unless KIVE_TEST_CLICKHOUSE_ADDR points at a server.
