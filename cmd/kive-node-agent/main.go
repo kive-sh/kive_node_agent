@@ -72,6 +72,9 @@ func run(args []string) error {
 	)
 
 	m := metrics.New()
+	if err := m.RegisterDroppedLogRecords(func() float64 { return float64(handler.Dropped()) }); err != nil {
+		return err
+	}
 
 	// The HTTP surface comes up first and reports 503, so a scraper or an
 	// operator can see the agent exists and why it is not ready yet.
