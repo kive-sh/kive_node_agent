@@ -11,7 +11,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -261,6 +260,3 @@ func verify(ctx context.Context, conn driver.Conn, cfg Config) error {
 	}
 	return nil
 }
-
-// ErrNotConnected is returned by helpers that need a live connection.
-var ErrNotConnected = errors.New("clickhouse: not connected")

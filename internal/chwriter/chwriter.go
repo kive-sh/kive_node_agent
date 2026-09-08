@@ -683,8 +683,10 @@ func (w *Writer) insert(ctx context.Context, batch []Row) error {
 	}
 	defer func() { _ = b.Close() }()
 
-	// One reused argument slice for the whole batch. The driver's variadic
-	// Append would otherwise allocate a fresh one per row.
+	// One reused argument slice for the whole batch, because the driver's
+	// variadic Append would otherwise allocate a fresh one per row. Safe
+	// because Append copies each value into its column and keeps no reference
+	// to the slice; the maps it does hold onto until Send are never mutated.
 	v := w.values
 	for i := range batch {
 		row := &batch[i]
