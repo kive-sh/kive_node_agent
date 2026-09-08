@@ -69,7 +69,14 @@ func TestCollectorEmitsNodeResourceMetrics(t *testing.T) {
 	root := filepath.Join("testdata", "proc")
 	reg := prometheus.NewRegistry()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if err := reg.Register(NewCollector(root, log)); err != nil {
+	c := NewCollector(root, log)
+	c.interfaceAddrs = func(name string) ([]string, error) {
+		if name == "eth0" {
+			return []string{"192.168.1.10"}, nil
+		}
+		return nil, nil
+	}
+	if err := reg.Register(c); err != nil {
 		t.Fatal(err)
 	}
 
@@ -110,6 +117,36 @@ func TestCollectorEmitsNodeResourceMetrics(t *testing.T) {
 		kive_node_agent_node_metrics_up 1
 	`), "kive_node_agent_node_metrics_up"); err != nil {
 		t.Fatalf("node_metrics_up diff:\n%s", err)
+	}
+
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP node_net_received_bytes_total The total number of bytes received
+		# TYPE node_net_received_bytes_total counter
+		node_net_received_bytes_total{interface="eth0"} 1e+09
+		node_net_received_bytes_total{interface="ens1"} 0
+		# HELP node_net_transmitted_bytes_total The total number of bytes transmitted
+		# TYPE node_net_transmitted_bytes_total counter
+		node_net_transmitted_bytes_total{interface="eth0"} 2e+09
+		node_net_transmitted_bytes_total{interface="ens1"} 0
+		# HELP node_net_received_packets_total The total number of packets received
+		# TYPE node_net_received_packets_total counter
+		node_net_received_packets_total{interface="eth0"} 5e+06
+		node_net_received_packets_total{interface="ens1"} 0
+		# HELP node_net_transmitted_packets_total The total number of packets transmitted
+		# TYPE node_net_transmitted_packets_total counter
+		node_net_transmitted_packets_total{interface="eth0"} 3e+06
+		node_net_transmitted_packets_total{interface="ens1"} 0
+		# HELP node_net_interface_up Status of the interface (0:down, 1:up)
+		# TYPE node_net_interface_up gauge
+		node_net_interface_up{interface="eth0"} 1
+		node_net_interface_up{interface="ens1"} 0
+		# HELP node_net_interface_ip IP address assigned to the interface
+		# TYPE node_net_interface_ip gauge
+		node_net_interface_ip{interface="eth0",ip="192.168.1.10"} 1
+	`), "node_net_received_bytes_total", "node_net_transmitted_bytes_total",
+		"node_net_received_packets_total", "node_net_transmitted_packets_total",
+		"node_net_interface_up", "node_net_interface_ip"); err != nil {
+		t.Fatalf("node_net_* diff:\n%s", err)
 	}
 }
 

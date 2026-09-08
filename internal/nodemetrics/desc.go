@@ -83,4 +83,34 @@ var (
 		"Meta information about the node",
 		[]string{"hostname", "kernel_version", "machine_id", "agent_version"}, nil,
 	)
+	nodeNetRxBytes = prometheus.NewDesc(
+		"node_net_received_bytes_total",
+		"The total number of bytes received",
+		[]string{"interface"}, nil,
+	)
+	nodeNetTxBytes = prometheus.NewDesc(
+		"node_net_transmitted_bytes_total",
+		"The total number of bytes transmitted",
+		[]string{"interface"}, nil,
+	)
+	nodeNetRxPackets = prometheus.NewDesc(
+		"node_net_received_packets_total",
+		"The total number of packets received",
+		[]string{"interface"}, nil,
+	)
+	nodeNetTxPackets = prometheus.NewDesc(
+		"node_net_transmitted_packets_total",
+		"The total number of packets transmitted",
+		[]string{"interface"}, nil,
+	)
+	nodeNetInterfaceUp = prometheus.NewDesc(
+		"node_net_interface_up",
+		"Status of the interface (0:down, 1:up)",
+		[]string{"interface"}, nil,
+	)
+	nodeNetInterfaceIP = prometheus.NewDesc(
+		"node_net_interface_ip",
+		"IP address assigned to the interface",
+		[]string{"interface", "ip"}, nil,
+	)
 )

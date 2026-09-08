@@ -72,6 +72,12 @@ func NodeMetricNames() []string {
 		"node_resources_disk_read_time_seconds_total",
 		"node_resources_disk_write_time_seconds_total",
 		"node_resources_disk_io_time_seconds_total",
+		"node_net_received_bytes_total",
+		"node_net_transmitted_bytes_total",
+		"node_net_received_packets_total",
+		"node_net_transmitted_packets_total",
+		"node_net_interface_up",
+		"node_net_interface_ip",
 		"kive_node_agent_node_metrics_up",
 		"node_info",
 	}

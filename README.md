@@ -176,6 +176,9 @@ Coroot-compatible node resource series for existing kive dashboards and alerts:
 - `node_resources_cpu_logical_cores`
 - `node_resources_memory_{total,free,available,cached}_bytes`
 - `node_resources_disk_{reads,writes,read_bytes,written_bytes,read_time_seconds,write_time_seconds,io_time_seconds}_total{device}`
+- `node_net_{received,transmitted}_{bytes,packets}_total{interface}` — host network counters
+- `node_net_interface_up{interface}` — 1 when up, 0 when down
+- `node_net_interface_ip{interface,ip}` — gauge `1` per global address on filtered interfaces
 - `node_info{hostname,kernel_version,machine_id,agent_version}` — gauge `1` on every
   scrape; unknown host fields are empty strings so dashboard joins stay stable
 
@@ -185,7 +188,10 @@ host`** (recommended) or bind-mount `/proc:/host/proc:ro` with
 `kive_node_agent_node_metrics_up=0` and the values reflect the container
 namespace instead of the worker.
 
-No privileged mode or cgroup mounts are needed for node-level metrics.
+Network counters are read from the host net namespace via pid 1's
+`/proc/net/dev` (same requirement as other host metrics). Production deploys
+use **`network_mode: host`** so interface addresses resolve correctly for
+`node_net_interface_ip`.
 
 ### Container resources (`container_resources_*`)
 
