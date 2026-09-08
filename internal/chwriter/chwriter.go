@@ -36,6 +36,14 @@ import (
 // size it against --max-tails.
 const defaultMaxContainers = 1024
 
+// ErrClosed is what Write returns once the writer is closing.
+//
+// Shutdown stops every tail before closing the writer, so a producer only meets
+// this if that ordering broke. Reporting it beats the alternatives: closing the
+// queue would panic the producer, and leaving it open would park it on a send
+// nothing will ever complete.
+var ErrClosed = errors.New("chwriter: writer is closed")
+
 // container is the per-container state a row needs.
 //
 // Everything here is constant for a container's lifetime, so it is built once
@@ -246,6 +254,16 @@ func (w *Writer) containerFor(c dockerlogs.Container) *container {
 }
 
 func (w *Writer) enqueue(ctx context.Context, row Row) error {
+	// Closing is checked before the send rather than raced against it. A row
+	// accepted after Run has drained the queue is silently dropped, and one
+	// offered to a full queue with no consumer left blocks for as long as the
+	// process lives.
+	select {
+	case <-w.closing:
+		return ErrClosed
+	default:
+	}
+
 	select {
 	case w.rows <- row:
 		return nil
@@ -266,6 +284,12 @@ func (w *Writer) enqueue(ctx context.Context, row Row) error {
 	select {
 	case w.rows <- row:
 		return nil
+	case <-w.closing:
+		return ErrClosed
+	// Run can also stop without Close, when the write context is cancelled.
+	// Nothing drains the queue after that either.
+	case <-w.done:
+		return ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	}

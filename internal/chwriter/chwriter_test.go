@@ -826,10 +826,12 @@ func TestFullQueueAndFullWALDoNotDeadlock(t *testing.T) {
 	waitFor(t, func() bool { return len(h.conn.delivered()) >= rows })
 }
 
-// Shutdown ordering is supposed to stop every tail before the writer closes,
-// but a send on a closed channel is a panic, and relying on distant ordering to
-// prevent it is fragile.
-func TestWriteRacingCloseDoesNotPanic(t *testing.T) {
+// Shutdown ordering is supposed to stop every tail before the writer closes.
+// Relying on that from a distance is fragile, and both obvious implementations
+// punish the mistake harshly: closing the queue panics the producer, and leaving
+// it open parks the producer on a send no one will ever complete. Write has to
+// return instead.
+func TestWriteAfterCloseReportsClosedInsteadOfBlocking(t *testing.T) {
 	h := newHarness(t, Config{QueueSize: 8, BatchSize: 4, BatchTimeout: 5 * time.Millisecond})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -840,22 +842,52 @@ func TestWriteRacingCloseDoesNotPanic(t *testing.T) {
 		_ = h.writer.Run(ctx)
 	}()
 
+	// Producers that keep going past Close, hard enough to fill the queue and
+	// leave several of them parked on a send.
 	var producers sync.WaitGroup
+	errs := make(chan error, 8)
 	for i := 0; i < 8; i++ {
 		producers.Add(1)
 		go func() {
 			defer producers.Done()
-			for j := 0; j < 200; j++ {
+			for j := 0; j < 500; j++ {
 				if err := h.writer.Write(ctx, testLine("svc", "line", time.Now())); err != nil {
+					errs <- err
 					return
 				}
 			}
+			errs <- nil
 		}()
 	}
 
 	time.Sleep(10 * time.Millisecond)
 	h.writer.Close()
-	producers.Wait()
+
+	stopped := make(chan struct{})
+	go func() {
+		producers.Wait()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("producers never came back from Write after Close")
+	}
+
+	// At this queue size, 4000 rows cannot all have been accepted before Close,
+	// so somebody has to have been turned away, and with the reason.
+	sawClosed := false
+	for i := 0; i < 8; i++ {
+		if err := <-errs; err != nil {
+			if !errors.Is(err, ErrClosed) {
+				t.Fatalf("Write error = %v, want ErrClosed", err)
+			}
+			sawClosed = true
+		}
+	}
+	if !sawClosed {
+		t.Fatal("every producer finished; the test no longer exercises Write racing Close")
+	}
 
 	select {
 	case <-done:
