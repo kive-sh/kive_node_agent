@@ -85,8 +85,30 @@ func run(args []string) error {
 		_ = statusSrv.Shutdown(shutdownCtx)
 	}()
 
+	// One goroutine owns the OS signal channel for the whole process, and both
+	// startup and the steady state watch what it publishes. Registering the
+	// handler only after ClickHouse is reachable left up to two minutes during
+	// which a SIGTERM killed the agent outright, and left nothing able to
+	// interrupt a dial to an unreachable server; handing the channel between two
+	// listeners instead would race a signal arriving exactly at the handover.
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancelStartup()
+
+	firstSignal := make(chan os.Signal, 1)
+	go func() {
+		sig := <-signals
+		cancelStartup()
+		firstSignal <- sig
+		// A second signal means an operator is out of patience. Stop
+		// immediately rather than finishing the flush.
+		<-signals
+		log.Warn("second signal received, exiting immediately")
+		os.Exit(1)
+	}()
 
 	docker, err := client.NewClientWithOpts(
 		client.WithHost(cfg.DockerHost),
@@ -239,19 +261,9 @@ func run(args []string) error {
 	statusSrv.SetReady(true)
 	log.Info("agent ready", "listen", cfg.Listen)
 
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-signals
+	sig := <-firstSignal
 	log.Info("shutting down", "signal", sig.String())
 	statusSrv.SetReady(false)
-
-	// A second signal means an operator is out of patience. Stop immediately
-	// rather than finishing the flush.
-	go func() {
-		<-signals
-		log.Warn("second signal received, exiting immediately")
-		os.Exit(1)
-	}()
 
 	shutdown(shutdownParams{
 		writer:         writer,
