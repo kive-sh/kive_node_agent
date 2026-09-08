@@ -166,6 +166,11 @@ func run(args []string) error {
 			} else {
 				m.WalCapacityBytes.Set(float64(cfg.WALMaxMB) * 1024 * 1024)
 				log.Info("wal ready", "dir", cfg.WALDir, "max_mb", cfg.WALMaxMB, "records", spool.Records())
+				if discarded := spool.Discarded(); discarded > 0 {
+					m.WalErrors.Inc()
+					log.Warn("wal recovery could not read part of the spool; those lines are lost",
+						"bytes", discarded)
+				}
 			}
 		}
 	}
