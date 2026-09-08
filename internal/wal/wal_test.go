@@ -318,7 +318,6 @@ func TestOversizedBlockIsSplitIntoBoundedFrames(t *testing.T) {
 		t.Fatalf("records = %d, want 200", got)
 	}
 
-	buf := make([]byte, scanBufferSize)
 	data, err := os.ReadFile(segmentPath(dir, 1))
 	if err != nil {
 		t.Fatal(err)
@@ -354,7 +353,6 @@ func TestOversizedBlockIsSplitIntoBoundedFrames(t *testing.T) {
 	if replayed != 200 {
 		t.Fatalf("replayed %d lines, want 200", replayed)
 	}
-	_ = buf
 }
 
 // The split point is chosen from the length of each body, but JSON escaping can
