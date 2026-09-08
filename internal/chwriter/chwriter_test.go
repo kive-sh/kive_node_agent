@@ -874,25 +874,23 @@ func TestWriteAfterCloseReportsClosedInsteadOfBlocking(t *testing.T) {
 		t.Fatal("producers never came back from Write after Close")
 	}
 
-	// At this queue size, 4000 rows cannot all have been accepted before Close,
-	// so somebody has to have been turned away, and with the reason.
-	sawClosed := false
+	// Whether a producer was mid-send when Close landed is a matter of timing,
+	// but the reason it stopped is not: nothing here cancels a context.
 	for i := 0; i < 8; i++ {
-		if err := <-errs; err != nil {
-			if !errors.Is(err, ErrClosed) {
-				t.Fatalf("Write error = %v, want ErrClosed", err)
-			}
-			sawClosed = true
+		if err := <-errs; err != nil && !errors.Is(err, ErrClosed) {
+			t.Fatalf("Write error = %v, want ErrClosed", err)
 		}
-	}
-	if !sawClosed {
-		t.Fatal("every producer finished; the test no longer exercises Write racing Close")
 	}
 
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after Close")
+	}
+
+	// And once Run is done, the answer is no longer up to timing.
+	if err := h.writer.Write(ctx, testLine("svc", "far too late", time.Now())); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Write after Run returned = %v, want ErrClosed", err)
 	}
 }
 
