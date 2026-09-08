@@ -9,8 +9,8 @@ import (
 	"strings"
 
 	dto "github.com/prometheus/client_model/go"
-	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 )
 
 // PipelineMetricNames lists every kive_node_agent_* and kive_log_errors_total series
