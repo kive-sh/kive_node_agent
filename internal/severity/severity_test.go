@@ -1,6 +1,9 @@
 package severity
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestClassify(t *testing.T) {
 	cases := []struct {
@@ -76,29 +79,87 @@ func TestErrorTextMatchesObservePreset(t *testing.T) {
 	}
 }
 
-func TestContainsFold(t *testing.T) {
+// The scanner replaced a set of regexps, so the shapes those patterns accepted
+// and rejected are worth pinning directly.
+func TestClassifyScannerEdges(t *testing.T) {
 	cases := []struct {
-		s, sub string
-		want   bool
+		name string
+		body string
+		want string
 	}{
-		{"hello ERROR world", "error", true},
-		{"hello error world", "ERROR", true},
-		{"ErRoR", "error", true},
-		{"err", "error", false},
-		{"", "error", false},
-		{"anything", "", true},
-		{"error", "error", true},
-		{"xxerrox", "error", false},
+		{"level name must fill the brackets", "[ERRORS] not a level", TextInfo},
+		{"bracket must close", "[ERROR unterminated", TextInfo},
+		{"empty brackets", "[] []", TextInfo},
+		{"bracket after other brackets", "[app] [main] [ERROR] boom", TextError},
+		{"json value must fill the quotes", `{"level":"errors"}`, TextInfo},
+		{"json key must be exactly level", `{"loglevel":"error"}`, TextInfo},
+		{"json key is case insensitive", `{"LEVEL":"error"}`, TextError},
+		{"json tolerates tabs around the colon", "{\"level\"\t:\t\"error\"}", TextError},
+		{"json value must be quoted", `{"level":error}`, TextInfo},
+		{"second level field still counts", `{"level":"info","level":"error"}`, TextError},
+		{"level word alone is not a level", `level error`, TextInfo},
+		{"trailing quote only", `unterminated "`, TextInfo},
+		{"a long run of brackets stays info", strings.Repeat("[x]", 500), TextInfo},
+		{"a long run of quotes stays info", strings.Repeat(`"a"`, 500), TextInfo},
 	}
 	for _, tc := range cases {
-		if got := containsFold(tc.s, tc.sub); got != tc.want {
-			t.Errorf("containsFold(%q, %q) = %v, want %v", tc.s, tc.sub, got, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			if got, _ := Classify(tc.body); got != tc.want {
+				t.Fatalf("Classify(%q) = %s, want %s", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLevelFromWord(t *testing.T) {
+	cases := map[string]uint8{
+		"error":    NumberError,
+		"ERROR":    NumberError,
+		"ErRoR":    NumberError,
+		"fatal":    NumberFatal,
+		"critical": NumberFatal,
+		"warn":     NumberWarn,
+		"warning":  NumberWarn,
+		"debug":    NumberDebug,
+		"trace":    NumberDebug,
+		"info":     0,
+		"err":      0,
+		"errors":   0,
+		"":         0,
+	}
+	for word, want := range cases {
+		if got := levelFromWord(word); got != want {
+			t.Errorf("levelFromWord(%q) = %d, want %d", word, got, want)
 		}
 	}
 }
 
 func BenchmarkClassifyPlainLine(b *testing.B) {
 	line := `10.0.0.4 - - [01/Jan/2026:00:00:00 +0000] "GET /health HTTP/1.1" 200 12`
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		Classify(line)
+	}
+}
+
+func BenchmarkClassifyLongPlainLine(b *testing.B) {
+	line := strings.Repeat("the quick brown fox jumps over the lazy dog ", 100)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		Classify(line)
+	}
+}
+
+func BenchmarkClassifyJSONError(b *testing.B) {
+	line := `{"ts":"2026-01-01T00:00:00Z","level":"error","msg":"upstream refused","attempt":3}`
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		Classify(line)
+	}
+}
+
+func BenchmarkClassifyBracketWarn(b *testing.B) {
+	line := "2026-01-01 12:00:00 [WARN] retrying connection to 10.0.0.5:9000"
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		Classify(line)
