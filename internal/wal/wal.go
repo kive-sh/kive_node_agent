@@ -127,6 +127,12 @@ type Log struct {
 	recordCount int
 	full        bool
 
+	// discarded is what recovery could not replay. Reported so the loss is
+	// visible: a torn tail from a crash and a frame written in a format this
+	// build does not recognize look identical here, and both mean unacknowledged
+	// log lines are gone.
+	discarded int64
+
 	// pendingFrame and pendingRecords describe the block last returned by
 	// PeekBlock, so AckBlock can adjust the live counts by subtraction instead
 	// of rescanning the spool.
@@ -265,11 +271,15 @@ func (l *Log) recoverLocked() error {
 			return err
 		}
 		if valid < size {
+			l.discarded += size - valid
 			if err := os.Truncate(segmentPath(l.dir, seg), valid); err != nil {
 				return err
 			}
 			// Everything past the torn frame is unreachable.
 			for _, later := range live[i+1:] {
+				if laterSize, err := segmentSize(segmentPath(l.dir, later)); err == nil {
+					l.discarded += laterSize
+				}
 				if err := os.Remove(segmentPath(l.dir, later)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 					return err
 				}
@@ -309,31 +319,36 @@ func (l *Log) Append(b Block) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	frames, records, err := l.enc.encodeChunks(b.Lines)
+	frames, err := l.enc.encodeChunks(b.Lines)
 	if err != nil {
 		return err
 	}
 
 	var total int64
 	for _, f := range frames {
-		total += int64(len(f))
+		total += int64(len(f.bytes))
 	}
 	if l.usageLocked()+total > l.maxBytes {
 		l.full = true
 		return ErrFull
 	}
 
-	for _, frame := range frames {
-		if err := l.appendFrameLocked(frame); err != nil {
+	// Both counts advance per frame. Totalling the records once at the end left
+	// the frames that had already landed out of the count when a later write
+	// failed, and PeekBlock stops as soon as the record count reaches zero, so
+	// those frames stayed on disk holding the cap with nothing willing to replay
+	// them until the next restart rescanned the spool.
+	for _, f := range frames {
+		if err := l.appendFrameLocked(f.bytes); err != nil {
 			if isNoSpace(err) {
 				l.full = true
 				return ErrFull
 			}
 			return err
 		}
-		l.liveBytes += int64(len(frame))
+		l.liveBytes += int64(len(f.bytes))
+		l.recordCount += f.records
 	}
-	l.recordCount += records
 	return nil
 }
 
@@ -365,7 +380,13 @@ func (l *Log) PeekBlock() (Block, bool, error) {
 		if !errors.Is(err, io.EOF) {
 			return Block{}, false, err
 		}
-		if !l.skipExhaustedSegmentLocked() {
+		skipped, err := l.skipExhaustedSegmentLocked()
+		if err != nil {
+			// Whether anything remains is now unknown, and guessing "nothing"
+			// would abandon it. The caller retries.
+			return Block{}, false, err
+		}
+		if !skipped {
 			// Nothing else on disk, so the counts are what is wrong. Trust the
 			// spool: a stuck non-zero record count makes the run loop peek
 			// forever.
@@ -380,10 +401,10 @@ func (l *Log) PeekBlock() (Block, bool, error) {
 // skipExhaustedSegmentLocked moves the ack pointer to the oldest segment after
 // the current one, reporting whether there was one. Each call strictly advances
 // ackSegment, so a caller can loop on it.
-func (l *Log) skipExhaustedSegmentLocked() bool {
+func (l *Log) skipExhaustedSegmentLocked() (bool, error) {
 	segs, err := listSegments(l.dir)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, seg := range segs {
 		if seg <= l.ackSegment {
@@ -398,9 +419,9 @@ func (l *Log) skipExhaustedSegmentLocked() bool {
 		// Retry the delete that presumably failed. Best effort: the pointer has
 		// already moved past it, and the accounting no longer counts its bytes.
 		_ = os.Remove(stale)
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 // AckBlock consumes the block last returned by PeekBlock.
@@ -461,6 +482,18 @@ func (l *Log) Records() int {
 	return l.recordCount
 }
 
+// Discarded reports the bytes recovery could not replay.
+//
+// Non-zero means log lines that were never acknowledged are gone: a tail torn by
+// a crash, or frames in a format this build does not recognize. It is worth
+// surfacing rather than recovering quietly, because it is the one place the
+// spool's at-least-once promise is broken.
+func (l *Log) Discarded() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.discarded
+}
+
 // Full reports whether the spool is at capacity. It is the state behind the
 // wal_full gauge, which must reflect the spool rather than the outcome of the
 // most recent insert.
@@ -509,6 +542,14 @@ type encoder struct {
 // signal to split further, not a failure.
 var errTooLarge = errors.New("wal: block payload exceeds the frame bound")
 
+// encodedFrame is one frame ready to append, carrying the record count its
+// header records. Append needs the per-frame count, because a multi-frame block
+// can fail part way through.
+type encodedFrame struct {
+	bytes   []byte
+	records int
+}
+
 // encodeChunks splits lines into frames whose payload stays under
 // maxBlockPayload and returns them in order.
 //
@@ -518,9 +559,8 @@ var errTooLarge = errors.New("wal: block payload exceeds the frame bound")
 // the bound can encode to six times it. A frame over the bound is one the reader
 // has to reject, and since reads only move forward, that would strand every
 // block written after it.
-func (e *encoder) encodeChunks(lines []dockerlogs.Line) ([][]byte, int, error) {
-	frames := make([][]byte, 0, 1)
-	total := 0
+func (e *encoder) encodeChunks(lines []dockerlogs.Line) ([]encodedFrame, error) {
+	frames := make([]encodedFrame, 0, 1)
 
 	for start := 0; start < len(lines); {
 		end := splitPoint(lines, start)
@@ -528,11 +568,10 @@ func (e *encoder) encodeChunks(lines []dockerlogs.Line) ([][]byte, int, error) {
 			frame, records, err := e.encode(lines[start:end])
 			switch {
 			case err == nil:
-				frames = append(frames, frame)
-				total += records
+				frames = append(frames, encodedFrame{bytes: frame, records: records})
 				start = end
 			case !errors.Is(err, errTooLarge):
-				return nil, 0, err
+				return nil, err
 			case end-start > 1:
 				// Halving rather than recomputing an estimate that has already
 				// been shown wrong for this data.
@@ -541,16 +580,15 @@ func (e *encoder) encodeChunks(lines []dockerlogs.Line) ([][]byte, int, error) {
 			default:
 				frame, records, err = e.encodeClipped(lines[start])
 				if err != nil {
-					return nil, 0, err
+					return nil, err
 				}
-				frames = append(frames, frame)
-				total += records
+				frames = append(frames, encodedFrame{bytes: frame, records: records})
 				start++
 			}
 			break
 		}
 	}
-	return frames, total, nil
+	return frames, nil
 }
 
 // splitPoint is the first guess at how many lines fit in one frame.

@@ -214,6 +214,38 @@ func TestTornTailDiscarded(t *testing.T) {
 	if ok {
 		t.Fatal("corrupt block should not be readable")
 	}
+	// Discarding it is right, doing so quietly is not: this is the one place the
+	// spool's at-least-once promise is broken, so it has to be reportable.
+	if l2.Discarded() <= 0 {
+		t.Fatal("Discarded = 0 after a torn frame was thrown away")
+	}
+}
+
+// A spool written by a build with a different frame format is indistinguishable
+// from a corrupt one, and it is discarded the same way. What must not happen is
+// that it goes unreported.
+func TestAnUnreadableSpoolReportsWhatItThrewAway(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "wal")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 4 KiB of bytes that are not frames in this format.
+	if err := os.WriteFile(segmentPath(dir, 1), []byte(strings.Repeat("legacy frame bytes", 256)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := Open(Options{Dir: dir, MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+
+	if l.Records() != 0 {
+		t.Fatalf("records = %d, want 0 from an unreadable segment", l.Records())
+	}
+	if got := l.Discarded(); got < 4096 {
+		t.Fatalf("Discarded = %d, want the whole unreadable segment", got)
+	}
 }
 
 func TestAckedSegmentDeletedAndBytesTracked(t *testing.T) {
@@ -510,6 +542,67 @@ func TestExhaustedSegmentThatCouldNotBeDeletedDoesNotDiscardTheRest(t *testing.T
 	}
 	if err := l.AckBlock(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A block large enough to split is several writes, and the later ones can fail
+// on their own. The frames that did land are on disk and have to be counted,
+// because PeekBlock stops as soon as the record count reaches zero: a count that
+// skipped them would leave them unreplayable until the next restart rescan.
+func TestAPartiallyWrittenBlockStillCountsWhatLanded(t *testing.T) {
+	l, dir := openTestLog(t, 1<<30)
+	defer func() { _ = l.Close() }()
+
+	ts := time.Now()
+
+	// Rotate on every frame, so which segment a frame lands in is not a
+	// question of how well it compressed.
+	l.segmentSize = 1
+	if err := l.Append(Block{Lines: []dockerlogs.Line{testLine("svc", "first", ts)}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Segment three cannot be opened as a file, so the second frame of the next
+	// block fails after the first has been written. A directory in the way is
+	// the one injection that does not depend on the test's uid.
+	if err := os.Mkdir(segmentPath(dir, 3), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Over maxBlockPayload by the split estimate, so this is at least two frames.
+	body := strings.Repeat("z", 32<<10)
+	lines := make([]dockerlogs.Line, 0, 200)
+	for i := 0; i < 200; i++ {
+		lines = append(lines, testLine("svc", body+strconv.Itoa(i), ts.Add(time.Duration(i))))
+	}
+	if err := l.Append(Block{Lines: lines}); err == nil {
+		t.Fatal("Append succeeded; the injected failure did not take")
+	}
+
+	// Whatever landed has to be reachable, and the two counts have to agree
+	// about it: bytes without records is a spool that holds its cap but reports
+	// nothing to replay.
+	if l.Bytes() > 0 && l.Records() == 0 {
+		t.Fatalf("wal holds %d bytes but reports 0 records; those frames can never be replayed",
+			l.Bytes())
+	}
+
+	var replayed int
+	for l.Records() > 0 {
+		block, ok, err := l.PeekBlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Fatalf("Records() = %d but PeekBlock found nothing", l.Records())
+		}
+		replayed += len(block.Lines)
+		if err := l.AckBlock(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if replayed < 2 {
+		t.Fatalf("replayed %d lines; the first line plus the frame that landed should both be there", replayed)
 	}
 }
 
