@@ -23,6 +23,7 @@ import (
 	"github.com/kive-sh/kive_node_agent/internal/chschema"
 	"github.com/kive-sh/kive_node_agent/internal/chwriter"
 	"github.com/kive-sh/kive_node_agent/internal/config"
+	"github.com/kive-sh/kive_node_agent/internal/containermetrics"
 	"github.com/kive-sh/kive_node_agent/internal/cursor"
 	"github.com/kive-sh/kive_node_agent/internal/dockerlogs"
 	"github.com/kive-sh/kive_node_agent/internal/enrich"
@@ -73,6 +74,8 @@ func run(args []string) error {
 		"worst_case_buffer_mb", cfg.WorstCaseBufferBytes()/(1024*1024),
 		"node_metrics", cfg.NodeMetrics,
 		"proc_root", cfg.ProcRoot,
+		"container_metrics", cfg.ContainerMetrics,
+		"cgroupfs_root", cfg.CgroupfsRoot,
 	)
 	warnIfBuffersExceedBudget(cfg, log)
 
@@ -136,6 +139,12 @@ func run(args []string) error {
 		return fmt.Errorf("docker: ping %s (is docker.sock mounted?): %w", cfg.DockerHost, err)
 	}
 	m.DockerUp.Set(1)
+
+	if cfg.ContainerMetrics {
+		if err := containermetrics.Register(m.Registry, docker, cfg.Allowlist, cfg.ProcRoot, cfg.CgroupfsRoot, log); err != nil {
+			return err
+		}
+	}
 
 	// A cursor store that cannot persist is a degradation, not a failure: the
 	// agent still ships logs, it just cannot resume precisely after a restart.

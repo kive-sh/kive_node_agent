@@ -80,6 +80,7 @@ cmd_up() {
 
 	docker run -d --name "$AGENT_NAME" --network host --pid host \
 		-v /var/run/docker.sock:/var/run/docker.sock:ro \
+		-v /sys/fs/cgroup:/host/sys/fs/cgroup:ro \
 		-v "$SMOKE/clickhouse_password:/secrets/clickhouse_password:ro" \
 		-v "${AGENT_VOL}:/data" \
 		--user 0:0 \
@@ -91,6 +92,7 @@ cmd_up() {
 		--clickhouse-insecure-skip-verify \
 		--listen=0.0.0.0:8080 \
 		--container-allowlist='^/docker/kive_test_' \
+		--cgroupfs-root=/host/sys/fs/cgroup \
 		--batch-timeout=500ms \
 		--log-level=debug
 

@@ -72,6 +72,10 @@ type Config struct {
 	NodeMetrics bool
 	ProcRoot    string
 
+	// Container resource metrics (cgroupfs + Docker).
+	ContainerMetrics bool
+	CgroupfsRoot     string
+
 	// MemoryLimitMB is the detected cgroup budget that derived defaults came
 	// from. Reported at startup so an operator can see what the agent sized
 	// itself against.
@@ -128,6 +132,9 @@ func Parse(args []string) (*Config, error) {
 
 		nodeMetrics = fs.Bool("node-metrics", true, "Expose host node_resources_* metrics from procfs")
 		procRoot    = fs.String("proc-root", "/proc", "Procfs root for host metrics (use /host/proc with a bind mount)")
+
+		containerMetrics = fs.Bool("container-metrics", true, "Expose container_resources_* metrics from cgroupfs")
+		cgroupfsRoot     = fs.String("cgroupfs-root", "/sys/fs/cgroup", "Cgroupfs root (use /host/sys/fs/cgroup with a bind mount)")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -150,6 +157,8 @@ func Parse(args []string) (*Config, error) {
 		"client-address":           "CLIENT_ADDRESS",
 		"node-metrics":             "NODE_METRICS",
 		"proc-root":                "PROC_ROOT",
+		"container-metrics":        "CONTAINER_METRICS",
+		"cgroupfs-root":            "CGROUPFS_ROOT",
 	}); err != nil {
 		return nil, err
 	}
@@ -186,6 +195,8 @@ func Parse(args []string) (*Config, error) {
 		ShutdownTimeout:     *shutdown,
 		NodeMetrics:         *nodeMetrics,
 		ProcRoot:            strings.TrimSpace(*procRoot),
+		ContainerMetrics:    *containerMetrics,
+		CgroupfsRoot:        strings.TrimSpace(*cgroupfsRoot),
 		MemoryLimitMB:       memMB,
 	}
 
@@ -258,6 +269,12 @@ func (c *Config) finalize() error {
 	}
 	if !filepath.IsAbs(c.ProcRoot) {
 		return fmt.Errorf("--proc-root %q must be an absolute path", c.ProcRoot)
+	}
+	if c.CgroupfsRoot == "" {
+		return errors.New("--cgroupfs-root must not be empty")
+	}
+	if !filepath.IsAbs(c.CgroupfsRoot) {
+		return fmt.Errorf("--cgroupfs-root %q must be an absolute path", c.CgroupfsRoot)
 	}
 
 	if c.AllowlistSource != "" {

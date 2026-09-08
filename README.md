@@ -137,7 +137,7 @@ than its budget allows and you are not seeing all of it.
 Gauges: `tails`, `containers_unsupported`, `catchup`, `write_queue_length`,
 `write_queue_capacity`, `write_queue_blocked`, `write_stalled_seconds`,
 `cursors`, `docker_up`, `clickhouse_up`, `wal_bytes`, `wal_capacity_bytes`,
-`wal_records`, `wal_full`, `build_info`, `node_metrics_up`.
+`wal_records`, `wal_full`, `build_info`, `node_metrics_up`, `container_metrics_up`.
 
 Histogram: `write_duration_seconds`.
 
@@ -161,6 +161,36 @@ host`** (recommended) or bind-mount `/proc:/host/proc:ro` with
 namespace instead of the worker.
 
 No privileged mode or cgroup mounts are needed for node-level metrics.
+
+### Container resources (`container_resources_*`)
+
+With `--container-metrics` (default), the agent reads cgroup statistics for
+**allowlisted running containers** and emits Coroot-compatible container
+resource series:
+
+- `container_resources_cpu_{usage,throttled,delay,limit}_*` — usage and throttling
+  from cgroup cpu/cpuacct (v1) or `cpu.stat`/`cpu.max` (v2); CPU delay from
+  taskstats when available
+- `container_resources_memory_{rss,cache,limit}_bytes`
+- `container_resources_disk_{size,used,reads,writes,read_bytes,written_bytes,delay}_*`
+  — per mount point where statfs succeeds; I/O counters from blkio (v1) or
+  `io.stat` (v2)
+- `container_oom_kills_total`
+- `container_info{container_id,image,systemd_triggered_by,systemd_type}` — gauge
+  `1` when the container is running and has an image; systemd labels are empty
+  for Docker jobs
+- `container_restarts_total` — Docker inspect `RestartCount`
+
+On cgroup v2 hosts, PSI counters are also emitted:
+`container_resources_{cpu,memory,io}_pressure_waiting_seconds_total{kind=some|full}`.
+
+Container metrics require **`pid: host`**, the Docker socket, and a read-only
+cgroup bind mount: `-v /sys/fs/cgroup:/host/sys/fs/cgroup:ro` with
+`--cgroupfs-root=/host/sys/fs/cgroup`. Taskstats (CPU and block I/O delay) needs
+root inside the container (`user: "0:0"`). No `privileged: true` is required.
+
+The collector auto-detects cgroup v1 vs v2 per container. Hybrid hosts prefer v1
+controller paths when present.
 
 ## Configuration
 
@@ -189,6 +219,8 @@ anything starts, so a bad value is an immediate non-zero exit.
 | `--shutdown-timeout` | `15s` | |
 | `--node-metrics` | `true` | expose host `node_resources_*` from procfs |
 | `--proc-root` | `/proc` | procfs root; use `/host/proc` with a bind mount |
+| `--container-metrics` | `true` | expose `container_resources_*` for allowlisted containers |
+| `--cgroupfs-root` | `/sys/fs/cgroup` | cgroupfs root; use `/host/sys/fs/cgroup` with a bind mount |
 
 Connections use the worker IP with `ServerName` unset, because kive issues
 certificates carrying IP SANs.

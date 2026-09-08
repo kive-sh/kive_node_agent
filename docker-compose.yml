@@ -39,6 +39,7 @@ services:
 
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
       - ./certs/ca-trust.crt:/certs/ca-trust.crt:ro
       - ./secrets/clickhouse_password:/secrets/clickhouse_password:ro
       # The only writable path, which is what lets read_only hold.
@@ -47,6 +48,7 @@ services:
     command:
       - --clickhouse-addr=127.0.0.1:8443
       - --listen=0.0.0.0:8080
+      - --cgroupfs-root=/host/sys/fs/cgroup
 
     logging:
       driver: local

@@ -1,0 +1,3 @@
+throttled_time 5000000000
+nr_periods 10
+nr_throttled 2

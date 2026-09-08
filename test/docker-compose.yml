@@ -70,6 +70,7 @@ services:
         condition: service_healthy
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
       - ./smoke/clickhouse_password:/secrets/clickhouse_password:ro
       - agent-data:/data
     user: "0:0"
@@ -83,6 +84,7 @@ services:
       - --clickhouse-insecure-skip-verify
       - --listen=0.0.0.0:8080
       - --container-allowlist=^/docker/kive_test_
+      - --cgroupfs-root=/host/sys/fs/cgroup
       - --batch-timeout=500ms
       - --log-level=debug
 
