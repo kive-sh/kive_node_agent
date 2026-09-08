@@ -201,6 +201,7 @@ func run(args []string) error {
 		MaxLineBytes:   cfg.MaxLineBytes,
 		LogPerSecond:   cfg.LogPerSecond,
 		LogBurst:       cfg.LogBurst,
+		MaxLabelLength: cfg.MaxLabelLength,
 	}, cursors, writer, m, log)
 
 	statusSrv.AddCheck("clickhouse", writer.Healthy)

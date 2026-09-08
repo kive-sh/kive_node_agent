@@ -73,6 +73,13 @@ type supHarness struct {
 
 func startSupervisor(t *testing.T, f *dockertest.Daemon, cfg Config, cur *cursor.Store, selfID string) *supHarness {
 	t.Helper()
+	return startSupervisorWith(t, f, cfg, cur, selfID, true)
+}
+
+// startSupervisorWith can leave the sink from committing cursors, which is what
+// an unreachable ClickHouse looks like from the reader's side.
+func startSupervisorWith(t *testing.T, f *dockertest.Daemon, cfg Config, cur *cursor.Store, selfID string, commit bool) *supHarness {
+	t.Helper()
 
 	if cfg.MaxTails == 0 {
 		cfg.MaxTails = 16
@@ -98,7 +105,10 @@ func startSupervisor(t *testing.T, f *dockertest.Daemon, cfg Config, cur *cursor
 		}
 	}
 
-	sink := &recordingSink{cur: cur}
+	sink := &recordingSink{}
+	if commit {
+		sink.cur = cur
+	}
 	m := metrics.New()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -415,6 +425,40 @@ func TestAgentRestartResumesFromPersistedCursors(t *testing.T) {
 	// The second agent must pick up exactly what it missed.
 	combined := append(first.sink.bodies(), second.sink.bodies()...)
 	assertNoGap(t, combined, 20)
+}
+
+// A reconnect with nothing acknowledged yet used to fall back to Tail=0, which
+// means "new lines only" and silently discards everything the container wrote
+// while the stream was down. That is the exact situation a ClickHouse outage
+// creates: lines are read and queued, so no cursor exists to resume from.
+func TestReconnectWithoutACursorDoesNotSkipTheGap(t *testing.T) {
+	f := dockertest.New(t)
+	c := f.AddContainer(&dockertest.Container{ID: dockertest.ContainerID(1), Name: "svc"})
+
+	h := startSupervisorWith(t, f, Config{}, nil, "", false)
+	waitForTail(t, f, c.ID)
+
+	base := time.Now().UTC()
+	for i := 1; i <= 5; i++ {
+		c.AppendLine(base.Add(time.Duration(i)*time.Millisecond), dockertest.Stdout, fmt.Sprintf("line-%d", i))
+	}
+	waitFor(t, "the first burst", func() bool { return countDistinct(h.sink.bodies()) >= 5 })
+
+	// The connection drops while the container keeps running, and it writes more
+	// before the tail gets back.
+	c.DropFollowers()
+	for i := 6; i <= 10; i++ {
+		c.AppendLine(base.Add(time.Duration(i)*time.Millisecond), dockertest.Stdout, fmt.Sprintf("line-%d", i))
+	}
+
+	waitFor(t, "the lines written during the reconnect", func() bool {
+		return countDistinct(h.sink.bodies()) >= 10
+	})
+	assertNoGap(t, h.sink.bodies(), 10)
+
+	if got := testutil.ToFloat64(h.m.TailReconnects); got == 0 {
+		t.Error("expected the dropped stream to be counted as a reconnect")
+	}
 }
 
 // A stopping container's final lines are only reachable through a non-following

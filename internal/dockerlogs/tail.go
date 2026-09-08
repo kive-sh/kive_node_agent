@@ -31,6 +31,10 @@ type tail struct {
 	m         *metrics.Metrics
 	log       *slog.Logger
 	limiter   *rate.Limiter
+
+	// observed is the newest timestamp this tail has read, acknowledged or not.
+	// Only the run goroutine touches it.
+	observed time.Time
 }
 
 // run follows one container until its context is cancelled or the container is
@@ -96,13 +100,22 @@ func (t *tail) run(ctx context.Context) error {
 // filter is inclusive, so this re-delivers the boundary line; consume drops it
 // via the dedupe window.
 //
-// Without a cursor this is a first start, and Tail="0" means "new lines only".
-// That is preferable to since=now because it needs no clock agreement between
-// the agent and the daemon, and it stops a fresh agent from ingesting the
-// entire retained history of every container on the host.
+// Without a cursor but with lines already read, fall back to the newest
+// timestamp this tail saw. Nothing is acknowledged yet — ClickHouse has been
+// unreachable since the tail started, or the cursor volume is read-only — so
+// there is no dedupe window and the boundary line arrives twice. That is the
+// right trade: Tail="0" here would silently skip everything the container wrote
+// while the stream was down, and a repeated line beats a gap.
+//
+// With neither, this is a genuine first start. Tail="0" means "new lines only",
+// which needs no clock agreement with the daemon and stops a fresh agent from
+// ingesting the entire retained history of every container on the host.
 func (t *tail) resumePosition() (since, tailArg string, resumeTS time.Time) {
 	if c, ok := t.cur.Get(t.container.Name); ok && !c.LastTS.IsZero() {
 		return formatSince(c.LastTS), "all", c.LastTS
+	}
+	if !t.observed.IsZero() {
+		return formatSince(t.observed), "all", time.Time{}
 	}
 	return "", "0", time.Time{}
 }
@@ -142,6 +155,12 @@ func (t *tail) consume(ctx context.Context, stream io.ReadCloser, resumeTS time.
 		if !ok {
 			t.m.ParseErrors.Inc()
 			ts = time.Now()
+		} else if ts.After(t.observed) {
+			// Advanced for every line read, including ones dropped below: this
+			// records how far the stream was consumed, not how far it was
+			// delivered. A substituted read time is deliberately excluded, since
+			// resuming from it could skip past lines the daemon still holds.
+			t.observed = ts
 		}
 		if body == "" {
 			return nil

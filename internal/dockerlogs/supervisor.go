@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/events"
@@ -166,7 +167,21 @@ func (s *Supervisor) handleEvent(ctx context.Context, msg events.Message) {
 		// The log file is gone with the container; there is nothing left to
 		// drain, so stop immediately.
 		s.stopTail(id)
+		s.forgetUnsupported(id)
 	}
+}
+
+// forgetUnsupported drops a destroyed container from the skip set. Without it
+// the set only ever grows, and on a node that churns containers using an
+// unreadable driver it grows for the lifetime of the process.
+func (s *Supervisor) forgetUnsupported(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.unsupported[id]; !ok {
+		return
+	}
+	delete(s.unsupported, id)
+	s.m.Unsupported.Set(float64(len(s.unsupported)))
 }
 
 // sync reconciles against the running container list. It only starts tails:
@@ -261,6 +276,12 @@ func (s *Supervisor) ensureTail(ctx context.Context, id string) {
 		s.mu.Lock()
 		delete(s.tails, id)
 		if errors.Is(runErr, errUnsupportedDriver) {
+			// A destroy event normally prunes this, but the event stream can
+			// gap, so cap it as well. Forgetting a few entries only costs one
+			// rediscovery each.
+			if len(s.unsupported) >= 4*s.cfg.MaxTails {
+				s.unsupported = make(map[string]struct{})
+			}
 			s.unsupported[id] = struct{}{}
 			s.m.Unsupported.Set(float64(len(s.unsupported)))
 		}
@@ -313,9 +334,7 @@ func (s *Supervisor) inspect(ctx context.Context, id string) (Container, error) 
 	}
 	if info.Config != nil {
 		c.Tty = info.Config.Tty
-		if info.Config.Labels != nil {
-			c.Labels = info.Config.Labels
-		}
+		c.Labels = clipLabels(info.Config.Labels, s.cfg.MaxLabelLength)
 	}
 	if info.State != nil && info.State.StartedAt != "" {
 		if started, err := time.Parse(time.RFC3339Nano, info.State.StartedAt); err == nil {
@@ -323,6 +342,39 @@ func (s *Supervisor) inspect(ctx context.Context, id string) (Container, error) 
 		}
 	}
 	return c, nil
+}
+
+// clipLabels copies the labels a tail keeps for its container's lifetime,
+// bounding each value.
+//
+// Retaining the daemon's own map would pin whatever the container declared, and
+// labels are neither small nor under our control: a compose config hash or a
+// whole command line is routine. Truncation allocates rather than reslicing,
+// because a substring keeps the original string's bytes alive.
+func clipLabels(labels map[string]string, maxValue int) map[string]string {
+	out := make(map[string]string, len(labels))
+	for k, v := range labels {
+		if k == "" || v == "" {
+			continue
+		}
+		if maxValue > 0 && len(v) > maxValue {
+			v = strings.Clone(v[:truncateAtRune(v, maxValue)])
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// truncateAtRune backs a byte limit off to the nearest rune boundary, so a
+// clipped value is still valid UTF-8.
+func truncateAtRune(s string, limit int) int {
+	if limit >= len(s) {
+		return len(s)
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return limit
 }
 
 func truncateID(id string) string {

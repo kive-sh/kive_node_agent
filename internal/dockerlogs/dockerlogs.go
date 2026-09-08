@@ -58,6 +58,9 @@ type Config struct {
 	MaxLineBytes   int
 	LogPerSecond   int
 	LogBurst       int
+	// MaxLabelLength bounds each Docker label value a tail retains. Zero keeps
+	// them whole.
+	MaxLabelLength int
 }
 
 // truncationMarker is appended to a line clipped at MaxLineBytes so the
