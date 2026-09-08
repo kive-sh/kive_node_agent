@@ -367,3 +367,43 @@ func TestClamp(t *testing.T) {
 		}
 	}
 }
+
+// The limits are each validated on their own, but it is their product that has
+// to fit in the cgroup, and the defaults have to leave room for the rest of the
+// agent.
+func TestWorstCaseBufferBytesFitsTheBudgetAtDefaults(t *testing.T) {
+	cfg, err := Parse(baseArgs(t))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	budget := int64(cfg.MemoryLimitMB) * 1024 * 1024
+	worst := cfg.WorstCaseBufferBytes()
+	if worst <= 0 {
+		t.Fatalf("WorstCaseBufferBytes = %d", worst)
+	}
+	if worst > budget {
+		t.Errorf("the default limits permit %d MiB of buffered lines against a %d MiB budget",
+			worst/(1024*1024), cfg.MemoryLimitMB)
+	}
+}
+
+// A raised line cap multiplies through every buffer, which is the combination
+// that gets an agent OOM-killed with nothing in its log to explain why.
+func TestWorstCaseBufferBytesGrowsWithTheLineCap(t *testing.T) {
+	small, err := Parse(baseArgs(t, "--max-line-bytes=16384", "--write-queue-size=4096"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	large, err := Parse(baseArgs(t, "--max-line-bytes=1048576", "--write-queue-size=4096"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	if large.WorstCaseBufferBytes() != 64*small.WorstCaseBufferBytes() {
+		t.Errorf("a 64x line cap gave %d against %d",
+			large.WorstCaseBufferBytes(), small.WorstCaseBufferBytes())
+	}
+	if large.WorstCaseBufferBytes() <= int64(large.MemoryLimitMB)*1024*1024 {
+		t.Error("a 1 MiB line cap should exceed the budget; the warning would never fire")
+	}
+}

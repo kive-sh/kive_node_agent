@@ -69,7 +69,9 @@ func run(args []string) error {
 		"client_address", cfg.ClientAddress,
 		"wal_dir", cfg.WALDir,
 		"wal_max_mb", cfg.WALMaxMB,
+		"worst_case_buffer_mb", cfg.WorstCaseBufferBytes()/(1024*1024),
 	)
+	warnIfBuffersExceedBudget(cfg, log)
 
 	m := metrics.New()
 	if err := m.RegisterDroppedLogRecords(func() float64 { return float64(handler.Dropped()) }); err != nil {
@@ -361,6 +363,31 @@ func flushCursors(ctx context.Context, cursors *cursor.Store, spool *wal.Log, in
 			}
 		}
 	}
+}
+
+// warnIfBuffersExceedBudget reports flag combinations the memory budget cannot
+// absorb.
+//
+// The individual limits are each validated, but nothing checks their product,
+// and the product is what has to fit in the cgroup. It is a warning rather than
+// a refusal because the ceiling assumes every queued line is at the maximum
+// length, which real logs never manage, so a config that trips this can still be
+// the right one for a deployment that knows its lines are short.
+func warnIfBuffersExceedBudget(cfg *config.Config, log *slog.Logger) {
+	if cfg.MemoryLimitMB <= 0 {
+		return
+	}
+	worst := cfg.WorstCaseBufferBytes()
+	budget := int64(cfg.MemoryLimitMB) * 1024 * 1024
+	if worst <= budget {
+		return
+	}
+	log.Warn("the configured limits permit more buffered log data than the memory budget",
+		"worst_case_mb", worst/(1024*1024),
+		"memory_limit_mb", cfg.MemoryLimitMB,
+		"remedy", "lower --write-queue-size, --max-line-bytes, --batch-size or --max-tails; "+
+			"the ceiling assumes every queued line is at --max-line-bytes, which is unlikely, "+
+			"but a burst of long lines would be met by the OOM killer")
 }
 
 // applyMemoryLimit sets a Go soft memory limit below the cgroup ceiling when
