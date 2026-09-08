@@ -12,12 +12,12 @@ import (
 )
 
 type psiStats struct {
-	CPUSome     float64
-	CPUFull     float64
-	MemorySome  float64
-	MemoryFull  float64
-	IOSome      float64
-	IOFull      float64
+	CPUSome    float64
+	CPUFull    float64
+	MemorySome float64
+	MemoryFull float64
+	IOSome     float64
+	IOFull     float64
 }
 
 func readPSI(cgroupRoot string, cg *cgroupPaths) (*psiStats, error) {

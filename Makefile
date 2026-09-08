@@ -54,7 +54,9 @@ test-down:
 
 # Runs integration tests against the local test stack. Start it with test-up first.
 test-integration:
-	KIVE_TEST_CLICKHOUSE_ADDR=127.0.0.1:8123 go test -tags integration ./test/integration/...
+	KIVE_TEST_CLICKHOUSE_ADDR=127.0.0.1:8123 \
+	KIVE_TEST_METRICS_URL=http://127.0.0.1:8080/metrics \
+	go test -tags integration ./test/integration/...
 
 # End-to-end check against a real ClickHouse and a log-spewing container.
 smoke:

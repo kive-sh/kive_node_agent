@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kive-sh/kive_node_agent/internal/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/procfs/blockdevice"
 )
 
@@ -55,27 +55,20 @@ func TestCollectorEmitsNodeResourceMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	metrics, err := reg.Gather()
+	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	names := metricNames(metrics)
-	for _, want := range []string{
-		"kive_node_agent_node_metrics_up",
-		"node_resources_cpu_usage_seconds_total",
-		"node_resources_cpu_logical_cores",
-		"node_resources_memory_total_bytes",
-		"node_resources_memory_available_bytes",
-		"node_resources_disk_reads_total",
-	} {
+	names := metrics.ParseGatheredMetricNames(families)
+	for _, want := range metrics.NodeMetricNames() {
 		if !names[want] {
 			t.Errorf("/metrics missing %s", want)
 		}
 	}
 
 	var cpuModes int
-	for _, mf := range metrics {
+	for _, mf := range families {
 		if mf.GetName() != "node_resources_cpu_usage_seconds_total" {
 			continue
 		}
@@ -116,12 +109,4 @@ func deviceNames(disks []blockdevice.Diskstats) []string {
 		names[i] = d.DeviceName
 	}
 	return names
-}
-
-func metricNames(families []*dto.MetricFamily) map[string]bool {
-	out := make(map[string]bool)
-	for _, mf := range families {
-		out[mf.GetName()] = true
-	}
-	return out
 }

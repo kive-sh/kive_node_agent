@@ -26,7 +26,10 @@ func readCPUStatV2(cgroupRoot string, cg *cgroupPaths) (*cpuStat, error) {
 	}
 	payload, err := os.ReadFile(cgroupPath(cgroupRoot, cg.v2, "cpu.max"))
 	if err != nil {
-		return res, nil
+		if os.IsNotExist(err) {
+			return res, nil
+		}
+		return nil, err
 	}
 	data := strings.TrimSpace(string(payload))
 	parts := strings.Fields(data)

@@ -17,18 +17,26 @@ import (
 	"github.com/kive-sh/kive_node_agent/internal/dockerutil"
 )
 
+type listFunc func(ctx context.Context, cli *client.Client, allowlist *regexp.Regexp, selfID string) ([]containerTarget, error)
+type delayFunc func(pids []int) delayTotals
+type diskMountsFunc func(procRoot string, pid int) ([]diskMount, error)
+
 // Collector reads cgroup and Docker metadata for allowlisted containers at
 // scrape time and emits Coroot-compatible container_resources_* metrics.
 type Collector struct {
-	docker      *client.Client
-	allowlist   *regexp.Regexp
-	procRoot    string
-	cgroupRoot  string
-	selfID      string
-	taskstats   *taskstatsReader
-	restarts    *restartTracker
-	log         *slog.Logger
+	docker        *client.Client
+	allowlist     *regexp.Regexp
+	procRoot      string
+	cgroupRoot    string
+	selfID        string
+	taskstats     *taskstatsReader
+	restarts      *restartTracker
+	log           *slog.Logger
 	scrapeTimeout time.Duration
+
+	list       listFunc
+	delays     delayFunc
+	readMounts diskMountsFunc
 }
 
 // NewCollector builds a collector for the given Docker client and host paths.
@@ -74,7 +82,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.scrapeTimeout)
 	defer cancel()
 
-	targets, err := listContainers(ctx, c.docker, c.allowlist, c.selfID)
+	targets, err := c.listTargets(ctx)
 	if err != nil {
 		c.log.Warn("container metrics discovery failed", "err", err)
 		ch <- prometheus.MustNewConstMetric(containerMetricsUp, prometheus.GaugeValue, 0)
@@ -118,7 +126,7 @@ func (c *Collector) collectContainer(ch chan<- prometheus.Metric, t containerTar
 	}
 
 	pids, _ := readPIDs(c.cgroupRoot, "", c.procRoot, t.PID, cg)
-	delays := c.taskstats.aggregate(pids)
+	delays := c.aggregateDelays(pids)
 	if delays.CPUDelaySeconds > 0 {
 		ch <- prometheus.MustNewConstMetric(containerCPUDelay, prometheus.CounterValue, delays.CPUDelaySeconds, id)
 	}
@@ -193,11 +201,29 @@ func (c *Collector) collectV2(ch chan<- prometheus.Metric, id string, pid int, c
 	return ok
 }
 
+func (c *Collector) listTargets(ctx context.Context) ([]containerTarget, error) {
+	if c.list != nil {
+		return c.list(ctx, c.docker, c.allowlist, c.selfID)
+	}
+	return listContainers(ctx, c.docker, c.allowlist, c.selfID)
+}
+
+func (c *Collector) aggregateDelays(pids []int) delayTotals {
+	if c.delays != nil {
+		return c.delays(pids)
+	}
+	return c.taskstats.aggregate(pids)
+}
+
 func (c *Collector) emitDisk(ch chan<- prometheus.Metric, id string, pid int, ioStats map[string]ioStat) {
 	if pid <= 0 {
 		return
 	}
-	mounts, err := readDiskMounts(c.procRoot, pid)
+	readFn := readDiskMounts
+	if c.readMounts != nil {
+		readFn = c.readMounts
+	}
+	mounts, err := readFn(c.procRoot, pid)
 	if err != nil {
 		return
 	}

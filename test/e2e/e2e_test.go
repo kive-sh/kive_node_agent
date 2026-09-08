@@ -140,6 +140,9 @@ func startPipeline(t *testing.T, d *dockertest.Daemon, ch *fakeClickHouse, opts 
 	}
 
 	m := metrics.New()
+	if err := m.RegisterDroppedLogRecords(func() float64 { return 0 }); err != nil {
+		t.Fatal(err)
+	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	writer := chwriter.New(ch, chwriter.Config{
@@ -551,5 +554,42 @@ func TestShutdownWhileBlockedOnAFullQueue(t *testing.T) {
 	}
 	if ch.rowCount() != 0 {
 		t.Errorf("%d rows were recorded while ClickHouse was down", ch.rowCount())
+	}
+}
+
+func TestPipelineMetricsCatalogPresentAndIncrements(t *testing.T) {
+	d := dockertest.New(t)
+	c := d.AddContainer(&dockertest.Container{
+		ID:   dockertest.ContainerID(1),
+		Name: "metrics-spewer",
+	})
+	ch := &fakeClickHouse{}
+	p := startPipeline(t, d, ch, pipelineOpts{})
+	waitForTail(t, d, c.ID)
+
+	ts := time.Now().UTC()
+	c.AppendLine(ts, dockertest.Stdout, "metrics catalog probe")
+	waitFor(t, "the row to land", func() bool { return ch.rowCount() == 1 })
+
+	families, err := p.m.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := metrics.ParseGatheredMetricNames(families)
+	if absent := metrics.Missing(names, metrics.PipelineMetricNames()); len(absent) > 0 {
+		t.Fatalf("missing pipeline metrics: %v", absent)
+	}
+
+	if got := testutil.ToFloat64(p.m.LinesRead); got < 1 {
+		t.Errorf("log_lines_read_total = %v, want >= 1", got)
+	}
+	if got := testutil.ToFloat64(p.m.LinesWritten); got < 1 {
+		t.Errorf("log_lines_written_total = %v, want >= 1", got)
+	}
+	if got := testutil.ToFloat64(p.m.WriteBatches); got < 1 {
+		t.Errorf("write_batches_total = %v, want >= 1", got)
+	}
+	if got := testutil.ToFloat64(p.m.Tails); got < 1 {
+		t.Errorf("tails = %v, want >= 1", got)
 	}
 }

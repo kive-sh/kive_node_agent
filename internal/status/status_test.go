@@ -17,6 +17,9 @@ import (
 func newTestServer(t *testing.T) (*Server, *metrics.Metrics) {
 	t.Helper()
 	m := metrics.New()
+	if err := m.RegisterDroppedLogRecords(func() float64 { return 0 }); err != nil {
+		t.Fatal(err)
+	}
 	return New("127.0.0.1:0", m.Registry, slog.New(slog.NewTextHandler(io.Discard, nil))), m
 }
 
@@ -83,43 +86,13 @@ func TestMetricsEndpointExposesEveryDocumentedSeries(t *testing.T) {
 	}
 	body := rec.Body.String()
 
-	want := []string{
-		// The compatibility metric, which existing alerts and the error-spike
-		// runbook are written against.
-		"kive_log_errors_total",
-
-		"kive_node_agent_log_lines_read_total",
-		"kive_node_agent_log_lines_written_total",
-		"kive_node_agent_log_lines_dropped_total",
-		"kive_node_agent_log_lines_truncated_total",
-		"kive_node_agent_log_lines_duplicate_total",
-		"kive_node_agent_log_lines_parse_errors_total",
-		"kive_node_agent_write_batches_total",
-		"kive_node_agent_write_errors_total",
-		"kive_node_agent_write_rows_retried_total",
-		"kive_node_agent_write_duration_seconds",
-		"kive_node_agent_tail_starts_total",
-		"kive_node_agent_tail_reconnects_total",
-		"kive_node_agent_containers_refused_total",
-		"kive_node_agent_docker_events_total",
-		"kive_node_agent_docker_event_stream_errors_total",
-		"kive_node_agent_cursor_persist_errors_total",
-		"kive_node_agent_tails",
-		"kive_node_agent_containers_unsupported",
-		"kive_node_agent_catchup",
-		"kive_node_agent_write_queue_length",
-		"kive_node_agent_write_queue_capacity",
-		"kive_node_agent_write_queue_blocked",
-		"kive_node_agent_write_stalled_seconds",
-		"kive_node_agent_cursors",
-		"kive_node_agent_docker_up",
-		"kive_node_agent_clickhouse_up",
-		"kive_node_agent_build_info",
-
-		// Go and process collectors, so heap can be compared to GOMEMLIMIT.
+	want := metrics.PipelineMetricNames()
+	// Go/process collectors are registered separately and are not part of the
+	// agent-owned catalog exercised by integration tests.
+	want = append(want,
 		"go_memstats_alloc_bytes",
 		"process_resident_memory_bytes",
-	}
+	)
 	for _, name := range want {
 		if !strings.Contains(body, name) {
 			t.Errorf("/metrics does not expose %s", name)

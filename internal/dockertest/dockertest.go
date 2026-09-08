@@ -76,11 +76,14 @@ type Line struct {
 
 // Container is a fake container with a log.
 type Container struct {
-	ID        string
-	Name      string
-	Labels    map[string]string
-	Tty       bool
-	StartedAt time.Time
+	ID           string
+	Name         string
+	Labels       map[string]string
+	Tty          bool
+	StartedAt    time.Time
+	PID          int
+	Image        string
+	RestartCount int
 	// UnsupportedDriver makes the logs endpoint answer the way the daemon does
 	// for syslog, fluentd, gelf and none.
 	UnsupportedDriver bool
@@ -286,7 +289,12 @@ func (d *Daemon) handleList(w http.ResponseWriter) {
 		if _, running := c.snapshot(); !running {
 			continue
 		}
-		out = append(out, container.Summary{ID: c.ID, Names: []string{"/" + c.Name}, Labels: c.Labels})
+		out = append(out, container.Summary{
+			ID:     c.ID,
+			Names:  []string{"/" + c.Name},
+			Labels: c.Labels,
+			State:  "running",
+		})
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -303,16 +311,21 @@ func (d *Daemon) handleInspect(w http.ResponseWriter, id string) {
 	}
 
 	c.mu.Lock()
+	pid := c.PID
+	image := c.Image
+	restartCount := c.RestartCount
 	resp := container.InspectResponse{
 		ContainerJSONBase: &container.ContainerJSONBase{
-			ID:   c.ID,
-			Name: "/" + c.Name,
+			ID:           c.ID,
+			Name:         "/" + c.Name,
+			RestartCount: restartCount,
 			State: &container.State{
 				Running:   c.running,
+				Pid:       pid,
 				StartedAt: c.StartedAt.Format(time.RFC3339Nano),
 			},
 		},
-		Config: &container.Config{Labels: c.Labels, Tty: c.Tty},
+		Config: &container.Config{Labels: c.Labels, Tty: c.Tty, Image: image},
 	}
 	c.mu.Unlock()
 
