@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -773,6 +774,161 @@ func TestReplayUsesStoredLabelsForGoneContainer(t *testing.T) {
 	if attrs[enrich.LabelJob] != "postgres" {
 		t.Fatalf("ResourceAttributes = %+v", attrs)
 	}
+}
+
+// The drain path used to hand a row back to the queue it is the only consumer
+// of. A producer blocked on the full queue could take the freed slot first,
+// leaving the consumer blocked on a send with nothing left to drain it: the
+// whole pipeline stopped, with no context able to unwedge it.
+func TestFullQueueAndFullWALDoNotDeadlock(t *testing.T) {
+	h := newHarnessWithWAL(t, Config{QueueSize: 2, BatchSize: 1, BatchTimeout: 5 * time.Millisecond}, 512)
+	h.conn.setFailures(1_000_000, errors.New("connection refused"))
+
+	ts := time.Now()
+	for {
+		err := h.spool.Append(wal.Block{Lines: []dockerlogs.Line{
+			testLine("svc", "prefill "+strings.Repeat("z", 200), ts),
+		}})
+		if errors.Is(err, wal.ErrFull) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = h.writer.Run(ctx) }()
+
+	// More rows than the queue holds, against a spool that cannot take them.
+	const rows = 12
+	written := make(chan error, rows)
+	for i := 0; i < rows; i++ {
+		body := "overflow-" + strconv.Itoa(i)
+		go func() { written <- h.writer.Write(ctx, testLine("svc", body, ts.Add(time.Duration(i)))) }()
+	}
+
+	waitFor(t, func() bool { return testutil.ToFloat64(h.m.WalFull) == 1 })
+
+	h.conn.setFailures(0, nil)
+	for i := 0; i < rows; i++ {
+		select {
+		case err := <-written:
+			if err != nil {
+				t.Fatalf("Write failed: %v", err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("the pipeline wedged with a full queue and a full WAL")
+		}
+	}
+
+	waitFor(t, func() bool { return len(h.conn.delivered()) >= rows })
+}
+
+// Shutdown ordering is supposed to stop every tail before the writer closes.
+// Relying on that from a distance is fragile, and both obvious implementations
+// punish the mistake harshly: closing the queue panics the producer, and leaving
+// it open parks the producer on a send no one will ever complete. Write has to
+// return instead.
+func TestWriteAfterCloseReportsClosedInsteadOfBlocking(t *testing.T) {
+	h := newHarness(t, Config{QueueSize: 8, BatchSize: 4, BatchTimeout: 5 * time.Millisecond})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = h.writer.Run(ctx)
+	}()
+
+	// Producers that keep going past Close, hard enough to fill the queue and
+	// leave several of them parked on a send.
+	var producers sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		producers.Add(1)
+		go func() {
+			defer producers.Done()
+			for j := 0; j < 500; j++ {
+				if err := h.writer.Write(ctx, testLine("svc", "line", time.Now())); err != nil {
+					errs <- err
+					return
+				}
+			}
+			errs <- nil
+		}()
+	}
+
+	time.Sleep(10 * time.Millisecond)
+	h.writer.Close()
+
+	stopped := make(chan struct{})
+	go func() {
+		producers.Wait()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("producers never came back from Write after Close")
+	}
+
+	// Whether a producer was mid-send when Close landed is a matter of timing,
+	// but the reason it stopped is not: nothing here cancels a context.
+	for i := 0; i < 8; i++ {
+		if err := <-errs; err != nil && !errors.Is(err, ErrClosed) {
+			t.Fatalf("Write error = %v, want ErrClosed", err)
+		}
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after Close")
+	}
+
+	// And once Run is done, the answer is no longer up to timing.
+	if err := h.writer.Write(ctx, testLine("svc", "far too late", time.Now())); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Write after Run returned = %v, want ErrClosed", err)
+	}
+}
+
+// wal_full drives an alert about possible loss, so it has to describe the spool.
+// Clearing it on any successful insert made it flap to zero while the spool was
+// still at capacity.
+func TestWalFullSurvivesASuccessfulInsert(t *testing.T) {
+	h := newHarnessWithWAL(t, Config{QueueSize: 4, BatchSize: 1, BatchTimeout: 5 * time.Millisecond}, 512)
+
+	ts := time.Now()
+	for {
+		err := h.spool.Append(wal.Block{Lines: []dockerlogs.Line{
+			testLine("svc", "prefill "+strings.Repeat("z", 200), ts),
+		}})
+		if errors.Is(err, wal.ErrFull) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !h.spool.Full() {
+		t.Fatal("the spool should be at capacity")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = h.writer.Run(ctx) }()
+
+	// Replay succeeds immediately, but the spool holds more than one block, so
+	// it is still full.
+	waitFor(t, func() bool { return len(h.conn.delivered()) > 0 })
+	if h.spool.Full() && testutil.ToFloat64(h.m.WalFull) != 1 {
+		t.Fatal("wal_full was cleared by a successful insert while the spool was still full")
+	}
+
+	waitFor(t, func() bool { return h.spool.Records() == 0 })
+	waitFor(t, func() bool { return testutil.ToFloat64(h.m.WalFull) == 0 })
 }
 
 func TestWalFullMetricWithoutDropping(t *testing.T) {

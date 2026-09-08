@@ -86,6 +86,7 @@ type Container struct {
 	running         bool
 	lines           []Line
 	afterFollowEnds func()
+	followGen       uint64
 }
 
 // New starts a fake daemon that is shut down when the test finishes.
@@ -214,12 +215,28 @@ func (c *Container) SetAfterFollowEnds(fn func()) {
 	c.afterFollowEnds = fn
 }
 
+// DropFollowers ends every in-flight following read without stopping the
+// container, which is what a dropped connection or a daemon restart looks like
+// to the agent. Distinguishing that from a container exiting is the whole reason
+// the tail inspects before it reconnects.
+func (c *Container) DropFollowers() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.followGen++
+}
+
 func (c *Container) snapshot() ([]Line, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]Line, len(c.lines))
 	copy(out, c.lines)
 	return out, c.running
+}
+
+func (c *Container) generation() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.followGen
 }
 
 func (d *Daemon) route(w http.ResponseWriter, r *http.Request) {
@@ -421,11 +438,15 @@ func (d *Daemon) handleLogs(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
+	gen := c.generation()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-time.After(2 * time.Millisecond):
+		}
+		if c.generation() != gen {
+			return
 		}
 
 		lines, running := c.snapshot()

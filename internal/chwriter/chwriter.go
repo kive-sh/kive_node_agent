@@ -32,22 +32,49 @@ import (
 	"github.com/kive-sh/kive_node_agent/internal/wal"
 )
 
+// defaultMaxContainers bounds the per-container cache when the caller does not
+// size it against --max-tails.
+const defaultMaxContainers = 1024
+
+// ErrClosed is what Write returns once the writer is closing.
+//
+// Shutdown stops every tail before closing the writer, so a producer only meets
+// this if that ordering broke. Reporting it beats the alternatives: closing the
+// queue would panic the producer, and leaving it open would park it on a send
+// nothing will ever complete.
+var ErrClosed = errors.New("chwriter: writer is closed")
+
+// container is the per-container state a row needs.
+//
+// Everything here is constant for a container's lifetime, so it is built once
+// and shared read-only by every row. Holding a pointer rather than four strings
+// and a map also keeps Row small, which matters because the queue holds
+// thousands of them.
+type container struct {
+	id      string
+	name    string
+	service string
+	bucket  string
+	job     string
+	attrs   map[string]string
+
+	// walLabels is attrs with the agent-derived keys removed, which is what the
+	// spool stores. Built on first use, because only a ClickHouse outage needs
+	// it, and only ever touched by the Run goroutine.
+	walLabels map[string]string
+}
+
 // Row is one otel_logs record.
 type Row struct {
-	Timestamp          time.Time
-	SeverityText       string
-	SeverityNumber     uint8
-	ServiceName        string
-	Body               string
-	ResourceAttributes map[string]string
-	LogAttributes      map[string]string
+	Timestamp      time.Time
+	Body           string
+	SeverityText   string
+	LogAttributes  map[string]string
+	SeverityNumber uint8
 
 	// Bookkeeping that never reaches ClickHouse.
-	key    string // cursor key: container name
-	id     string // container ID
-	hash   uint64
-	bucket string
-	job    string
+	src  *container
+	hash uint64
 }
 
 // Config configures the writer.
@@ -59,6 +86,10 @@ type Config struct {
 	BatchTimeout time.Duration
 	Timeout      time.Duration
 	Enrich       enrich.Options
+
+	// MaxContainers bounds the per-container attribute cache. Zero uses
+	// defaultMaxContainers.
+	MaxContainers int
 
 	// RetryMin and RetryMax bound the insert retry schedule. Zero uses the
 	// package defaults; tests shrink them so a retry path does not cost
@@ -85,22 +116,29 @@ type Writer struct {
 	log       *slog.Logger
 	statement string
 
-	rows      chan Row
+	rows chan Row
+	// closing is signalled instead of closing rows. Closing the queue itself
+	// would make a producer that has not stopped yet panic on send, and the
+	// shutdown ordering that prevents it is easy to break from a distance.
+	closing   chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
 
 	blocked     atomic.Int64
 	fatal       atomic.Bool
 	lastSuccess atomic.Int64 // unix nanoseconds
-	lastErr     error
 
-	// Container attributes are constant for a container's lifetime, so they are
-	// built once instead of per line. The maps are shared read-only across rows.
-	attrMu    sync.RWMutex
-	attrCache map[string]map[string]string
+	mu    sync.RWMutex
+	cache map[string]*container
 
 	stdoutAttrs map[string]string
 	stderrAttrs map[string]string
+
+	// Everything below belongs to the Run goroutine alone.
+	batch  []Row
+	carry  []Row
+	values []any
+	marks  map[string]mark
 }
 
 var _ dockerlogs.Sink = (*Writer)(nil)
@@ -114,6 +152,9 @@ func New(conn Conn, cfg Config, cur *cursor.Store, spool *wal.Log, m *metrics.Me
 	if cfg.RetryMax <= 0 {
 		cfg.RetryMax = backoff.Max
 	}
+	if cfg.MaxContainers <= 0 {
+		cfg.MaxContainers = defaultMaxContainers
+	}
 	w := &Writer{
 		conn: conn,
 		cfg:  cfg,
@@ -124,10 +165,14 @@ func New(conn Conn, cfg Config, cur *cursor.Store, spool *wal.Log, m *metrics.Me
 		statement: "INSERT INTO " + cfg.Table +
 			" (Timestamp, SeverityText, SeverityNumber, ServiceName, Body, ResourceAttributes, LogAttributes)",
 		rows:        make(chan Row, cfg.QueueSize),
+		closing:     make(chan struct{}),
 		done:        make(chan struct{}),
-		attrCache:   make(map[string]map[string]string),
+		cache:       make(map[string]*container),
 		stdoutAttrs: enrich.LogAttrs(dockerlogs.StreamStdout, cfg.Enrich),
 		stderrAttrs: enrich.LogAttrs(dockerlogs.StreamStderr, cfg.Enrich),
+		batch:       make([]Row, 0, cfg.BatchSize),
+		values:      make([]any, 7),
+		marks:       make(map[string]mark),
 	}
 	w.lastSuccess.Store(time.Now().UnixNano())
 	m.QueueCapacity.Set(float64(cfg.QueueSize))
@@ -143,7 +188,6 @@ func (w *Writer) Write(ctx context.Context, line dockerlogs.Line) error {
 
 func (w *Writer) rowFromLine(line dockerlogs.Line) Row {
 	text, number := severity.Classify(line.Body)
-	bucket, job := enrich.Identity(line.Container)
 
 	logAttrs := w.stdoutAttrs
 	if line.Stream == dockerlogs.StreamStderr {
@@ -151,71 +195,77 @@ func (w *Writer) rowFromLine(line dockerlogs.Line) Row {
 	}
 
 	return Row{
-		Timestamp:          line.Timestamp,
-		SeverityText:       text,
-		SeverityNumber:     number,
-		ServiceName:        line.Container.ResourceID(),
-		Body:               line.Body,
-		ResourceAttributes: w.resourceAttrs(line.Container),
-		LogAttributes:      logAttrs,
-		key:                line.Container.Name,
-		id:                 line.Container.ID,
-		hash:               line.Hash,
-		bucket:             bucket,
-		job:                job,
+		Timestamp:      line.Timestamp,
+		Body:           line.Body,
+		SeverityText:   text,
+		LogAttributes:  logAttrs,
+		SeverityNumber: number,
+		src:            w.containerFor(line.Container),
+		hash:           line.Hash,
 	}
 }
 
-func (w *Writer) rowFromWAL(line dockerlogs.Line) Row {
-	text, number := severity.Classify(line.Body)
-	bucket, job := enrich.Identity(line.Container)
-
-	logAttrs := w.stdoutAttrs
-	if line.Stream == dockerlogs.StreamStderr {
-		logAttrs = w.stderrAttrs
+// containerFor returns the cached state for a container, deriving it on first
+// sight. Rebuilding the attribute map per line would allocate on the hottest
+// path in the agent for a value that cannot change.
+func (w *Writer) containerFor(c dockerlogs.Container) *container {
+	key := c.ID
+	if key == "" {
+		key = c.Name
 	}
 
-	return Row{
-		Timestamp:          line.Timestamp,
-		SeverityText:       text,
-		SeverityNumber:     number,
-		ServiceName:        line.Container.ResourceID(),
-		Body:               line.Body,
-		ResourceAttributes: enrich.Resource(line.Container, w.cfg.Enrich),
-		LogAttributes:      logAttrs,
-		key:                line.Container.Name,
-		id:                 line.Container.ID,
-		hash:               line.Hash,
-		bucket:             bucket,
-		job:                job,
-	}
-}
-
-func (w *Writer) resourceAttrs(c dockerlogs.Container) map[string]string {
-	w.attrMu.RLock()
-	attrs, ok := w.attrCache[c.ID]
-	w.attrMu.RUnlock()
+	w.mu.RLock()
+	info, ok := w.cache[key]
+	w.mu.RUnlock()
 	if ok {
-		return attrs
+		return info
 	}
 
-	attrs = enrich.Resource(c, w.cfg.Enrich)
+	bucket, job := enrich.Identity(c)
+	info = &container{
+		id:      c.ID,
+		name:    c.Name,
+		service: c.ResourceID(),
+		bucket:  bucket,
+		job:     job,
+		attrs:   enrich.Resource(c, w.cfg.Enrich),
+	}
 
-	w.attrMu.Lock()
+	w.mu.Lock()
 	// A container ID is never reused, so entries only go stale when containers
-	// disappear. Reset wholesale rather than tracking liveness here.
-	if len(w.attrCache) > 4096 {
-		w.attrCache = make(map[string]map[string]string)
+	// disappear. Evict a few at random rather than dropping the whole cache,
+	// which would make every live container re-derive its attributes at once.
+	for len(w.cache) >= w.cfg.MaxContainers {
+		evicted := 0
+		for k := range w.cache {
+			delete(w.cache, k)
+			if evicted++; evicted >= 8 {
+				break
+			}
+		}
 	}
-	w.attrCache[c.ID] = attrs
-	w.attrMu.Unlock()
-	return attrs
+	if existing, ok := w.cache[key]; ok {
+		info = existing
+	} else {
+		w.cache[key] = info
+	}
+	w.mu.Unlock()
+	return info
 }
 
 func (w *Writer) enqueue(ctx context.Context, row Row) error {
+	// Closing is checked before the send rather than raced against it. A row
+	// accepted after Run has drained the queue is silently dropped, and one
+	// offered to a full queue with no consumer left blocks for as long as the
+	// process lives.
+	select {
+	case <-w.closing:
+		return ErrClosed
+	default:
+	}
+
 	select {
 	case w.rows <- row:
-		w.m.QueueLength.Set(float64(len(w.rows)))
 		return nil
 	default:
 	}
@@ -233,8 +283,13 @@ func (w *Writer) enqueue(ctx context.Context, row Row) error {
 
 	select {
 	case w.rows <- row:
-		w.m.QueueLength.Set(float64(len(w.rows)))
 		return nil
+	case <-w.closing:
+		return ErrClosed
+	// Run can also stop without Close, when the write context is cancelled.
+	// Nothing drains the queue after that either.
+	case <-w.done:
+		return ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -245,39 +300,30 @@ func (w *Writer) enqueue(ctx context.Context, row Row) error {
 func (w *Writer) Run(ctx context.Context) error {
 	defer close(w.done)
 
+	timer := time.NewTimer(w.cfg.BatchTimeout)
+	stopTimer(timer)
+	defer timer.Stop()
+
 	for {
 		if ctx.Err() != nil {
-			w.spillAll(ctx)
+			w.spillAll()
 			return ctx.Err()
 		}
 
-		if w.wal != nil && w.wal.Records() > 0 {
-			block, ok, err := w.wal.PeekBlock()
+		// The spool is drained before the queue: its rows are older, and
+		// leaving them behind would hold the cap against new overflow.
+		if replayed, err := w.replayOne(ctx); replayed {
 			if err != nil {
-				w.log.Error("wal peek failed", "error", err)
-				w.m.WalErrors.Inc()
-			} else if ok {
-				batch := w.rowsFromBlock(block)
-				if w.deliver(ctx, batch, true) {
-					if err := w.wal.AckBlock(); err != nil {
-						w.log.Error("wal ack failed", "error", err)
-						w.m.WalErrors.Inc()
-					} else {
-						w.m.WalRecordsReplayed.Add(float64(len(batch)))
-						w.updateWalMetrics()
-					}
-					continue
-				}
 				w.drainQueueToWAL()
 				if !backoff.Sleep(ctx, backoff.Jitter(w.cfg.RetryMin)) {
-					w.spillAll(ctx)
+					w.spillAll()
 					return ctx.Err()
 				}
-				continue
 			}
+			continue
 		}
 
-		batch, closed := w.collectBatch(ctx)
+		batch, closed := w.collectBatch(ctx, timer)
 		if len(batch) == 0 {
 			if closed {
 				return nil
@@ -285,89 +331,153 @@ func (w *Writer) Run(ctx context.Context) error {
 			continue
 		}
 
-		if w.deliver(ctx, batch, false) {
+		if err := w.deliver(ctx, batch); err == nil {
 			continue
 		}
 
-		if w.wal != nil {
-			if err := w.appendRowsToWAL(batch); err == nil {
-				continue
-			} else if !errors.Is(err, wal.ErrFull) {
-				w.log.Error("wal append failed", "error", err)
-				w.m.WalErrors.Inc()
-			} else {
-				w.m.WalFull.Set(1)
-				w.updateWalMetrics()
-			}
+		// Spooling to disk lets the tails keep reading. Only when that is
+		// impossible does the queue become the backlog again.
+		if w.appendRowsToWAL(batch) == nil {
+			continue
 		}
-
 		if !w.sendInPlace(ctx, batch) {
-			w.spillAll(ctx)
+			w.spillAll()
 			return ctx.Err()
 		}
 	}
 }
 
-func (w *Writer) collectBatch(ctx context.Context) ([]Row, bool) {
-	batch := make([]Row, 0, w.cfg.BatchSize)
-	timer := time.NewTimer(w.cfg.BatchTimeout)
-	defer timer.Stop()
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
+// replayOne delivers the oldest spooled block. It reports whether a block was
+// found and, if so, whether delivering it failed.
+func (w *Writer) replayOne(ctx context.Context) (bool, error) {
+	if w.wal == nil || w.wal.Records() == 0 {
+		return false, nil
 	}
 
-	select {
-	case row, ok := <-w.rows:
-		if !ok {
-			return batch, true
+	block, ok, err := w.wal.PeekBlock()
+	if err != nil {
+		w.log.Error("wal peek failed", "error", err)
+		w.m.WalErrors.Inc()
+		return false, nil
+	}
+	if !ok {
+		return false, nil
+	}
+
+	batch := w.rowsFromBlock(block)
+	if err := w.deliver(ctx, batch); err != nil {
+		return true, err
+	}
+	if err := w.wal.AckBlock(); err != nil {
+		// AckBlock consumes the block regardless, so this is a lost pointer
+		// rather than a repeat.
+		w.log.Error("wal ack failed", "error", err)
+		w.m.WalErrors.Inc()
+	}
+	w.m.WalRecordsReplayed.Add(float64(len(batch)))
+	w.updateWalMetrics()
+	return true, nil
+}
+
+// collectBatch gathers up to BatchSize rows, returning early on the batch
+// timeout. It reports true once the writer is closing and nothing is left.
+//
+// The backing array is reused across batches and zeroed first: a stale Row keeps
+// its body and attribute map reachable, so an array sized for --batch-size would
+// otherwise pin the previous batch's log text until the next one refilled it.
+func (w *Writer) collectBatch(ctx context.Context, timer *time.Timer) ([]Row, bool) {
+	clear(w.batch)
+	batch := w.batch[:0]
+
+	if len(w.carry) > 0 {
+		batch = append(batch, w.carry...)
+		clear(w.carry)
+		w.carry = w.carry[:0]
+	}
+
+	for len(batch) == 0 {
+		select {
+		case row := <-w.rows:
+			batch = append(batch, row)
+		default:
+			select {
+			case row := <-w.rows:
+				batch = append(batch, row)
+			case <-w.closing:
+				batch = w.fillFromQueue(batch)
+				w.batch = batch
+				w.m.QueueLength.Set(float64(len(w.rows)))
+				return batch, len(batch) == 0
+			case <-ctx.Done():
+				w.batch = batch
+				return batch, false
+			}
 		}
-		batch = append(batch, row)
-	case <-ctx.Done():
-		return batch, false
 	}
 
 	timer.Reset(w.cfg.BatchTimeout)
 fill:
 	for len(batch) < w.cfg.BatchSize {
+		// Prefer whatever is already queued, so a pending close or an expired
+		// timer cannot cut a batch short while rows are waiting.
 		select {
-		case row, ok := <-w.rows:
-			if !ok {
-				break fill
-			}
+		case row := <-w.rows:
 			batch = append(batch, row)
+			continue
+		default:
+		}
+		select {
+		case row := <-w.rows:
+			batch = append(batch, row)
+		case <-w.closing:
+			break fill
 		case <-timer.C:
 			break fill
 		case <-ctx.Done():
 			break fill
 		}
 	}
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
+	stopTimer(timer)
 
+	w.batch = batch
 	w.m.QueueLength.Set(float64(len(w.rows)))
 	return batch, false
 }
 
-// deliver inserts a batch once. It returns true when ClickHouse acknowledged it.
-func (w *Writer) deliver(ctx context.Context, batch []Row, _ bool) bool {
+// fillFromQueue moves whatever is queued into dst without blocking.
+func (w *Writer) fillFromQueue(dst []Row) []Row {
+	for len(dst) < w.cfg.BatchSize {
+		select {
+		case row := <-w.rows:
+			dst = append(dst, row)
+		default:
+			return dst
+		}
+	}
+	return dst
+}
+
+func stopTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
+
+// deliver inserts a batch once, returning nil when ClickHouse acknowledged it.
+func (w *Writer) deliver(ctx context.Context, batch []Row) error {
 	if len(batch) == 0 {
-		return true
+		return nil
 	}
 	start := time.Now()
-	err := w.insert(ctx, batch)
-	if err == nil {
-		w.onInsertSuccess(batch, time.Since(start))
-		return true
+	if err := w.insert(ctx, batch); err != nil {
+		w.onInsertFailure(err, batch)
+		return err
 	}
-	w.onInsertFailure(err, batch)
-	return false
+	w.onInsertSuccess(batch, time.Since(start))
+	return nil
 }
 
 func (w *Writer) sendInPlace(ctx context.Context, batch []Row) bool {
@@ -377,16 +487,16 @@ func (w *Writer) sendInPlace(ctx context.Context, batch []Row) bool {
 
 	delay := w.cfg.RetryMin
 	for attempt := 1; ; attempt++ {
-		if w.deliver(ctx, batch, false) {
+		err := w.deliver(ctx, batch)
+		if err == nil {
 			return true
 		}
 		if ctx.Err() != nil {
 			return false
 		}
 
-		kind := classify(w.lastErr)
 		w.log.Warn("clickhouse insert failed, retrying in place",
-			"rows", len(batch), "kind", kind, "attempt", attempt)
+			"rows", len(batch), "kind", classify(err), "attempt", attempt, "error", err)
 
 		if !backoff.Sleep(ctx, backoff.Jitter(delay)) {
 			return false
@@ -401,7 +511,6 @@ func (w *Writer) onInsertSuccess(batch []Row, elapsed time.Duration) {
 	w.m.LinesWritten.Add(float64(len(batch)))
 	w.m.ClickHouseUp.Set(1)
 	w.m.WriteStalled.Set(0)
-	w.m.WalFull.Set(0)
 	w.lastSuccess.Store(time.Now().UnixNano())
 	w.fatal.Store(false)
 	w.commit(batch)
@@ -409,7 +518,6 @@ func (w *Writer) onInsertSuccess(batch []Row, elapsed time.Duration) {
 }
 
 func (w *Writer) onInsertFailure(err error, batch []Row) {
-	w.lastErr = err
 	kind := classify(err)
 	w.m.WriteErrors.WithLabelValues(kind).Inc()
 	w.m.RowsRetried.Add(float64(len(batch)))
@@ -422,8 +530,8 @@ func (w *Writer) onInsertFailure(err error, batch []Row) {
 
 func (w *Writer) rowsFromBlock(block wal.Block) []Row {
 	rows := make([]Row, 0, len(block.Lines))
-	for _, line := range block.Lines {
-		rows = append(rows, w.rowFromWAL(line))
+	for i := range block.Lines {
+		rows = append(rows, w.rowFromLine(block.Lines[i]))
 	}
 	return rows
 }
@@ -437,8 +545,27 @@ func (w *Writer) rowsToBlock(rows []Row) wal.Block {
 }
 
 func (w *Writer) rowToLine(row *Row) dockerlogs.Line {
-	labels := make(map[string]string)
-	for k, v := range row.ResourceAttributes {
+	return dockerlogs.Line{
+		Container: dockerlogs.Container{
+			ID:     row.src.id,
+			Name:   row.src.name,
+			Labels: w.walLabels(row.src),
+		},
+		Timestamp: row.Timestamp,
+		Stream:    row.LogAttributes[enrich.AttrIOStream],
+		Body:      row.Body,
+		Hash:      row.hash,
+	}
+}
+
+// walLabels recovers the container's own labels from its attribute map, dropping
+// the keys the agent derives and will derive again on replay.
+func (w *Writer) walLabels(src *container) map[string]string {
+	if src.walLabels != nil {
+		return src.walLabels
+	}
+	labels := make(map[string]string, len(src.attrs))
+	for k, v := range src.attrs {
 		switch k {
 		case enrich.AttrContainerID, enrich.AttrContainerName, enrich.AttrHostName:
 			continue
@@ -446,85 +573,88 @@ func (w *Writer) rowToLine(row *Row) dockerlogs.Line {
 			labels[k] = v
 		}
 	}
-	stream := row.LogAttributes[enrich.AttrIOStream]
-	return dockerlogs.Line{
-		Container: dockerlogs.Container{
-			ID:     row.id,
-			Name:   row.key,
-			Labels: labels,
-		},
-		Timestamp: row.Timestamp,
-		Stream:    stream,
-		Body:      row.Body,
-		Hash:      row.hash,
-	}
+	src.walLabels = labels
+	return labels
 }
 
+// appendRowsToWAL spools a batch. A nil WAL or a full one returns an error so
+// the caller falls back to retrying in place.
 func (w *Writer) appendRowsToWAL(batch []Row) error {
-	block := w.rowsToBlock(batch)
-	if err := w.wal.Append(block); err != nil {
+	if w.wal == nil {
+		return wal.ErrFull
+	}
+	if err := w.wal.Append(w.rowsToBlock(batch)); err != nil {
+		w.noteWALAppendError(err)
 		return err
 	}
 	w.m.WalRecordsWritten.Add(float64(len(batch)))
-	w.m.WalFull.Set(0)
 	w.updateWalMetrics()
 	return nil
 }
 
+func (w *Writer) noteWALAppendError(err error) {
+	if !errors.Is(err, wal.ErrFull) {
+		w.log.Error("wal append failed", "error", err)
+		w.m.WalErrors.Inc()
+	}
+	w.updateWalMetrics()
+}
+
+// drainQueueToWAL moves queued rows into the spool while ClickHouse is
+// unreachable, so tails keep draining Docker's log files instead of blocking.
+//
+// Rows that do not fit are held in carry for the next batch. Pushing them back
+// onto the queue would deadlock: a producer blocked on a full queue can take the
+// freed slot first, and then the only consumer is itself blocked on a send with
+// nothing left to drain it.
 func (w *Writer) drainQueueToWAL() {
 	if w.wal == nil {
 		return
 	}
+	if len(w.carry) > 0 {
+		if err := w.appendRowsToWAL(w.carry); err != nil {
+			return
+		}
+		clear(w.carry)
+		w.carry = w.carry[:0]
+	}
 	for {
-		select {
-		case row := <-w.rows:
-			if err := w.appendRowsToWAL([]Row{row}); err != nil {
-				if errors.Is(err, wal.ErrFull) {
-					w.m.WalFull.Set(1)
-					w.updateWalMetrics()
-				}
-				w.rows <- row
-				w.m.QueueLength.Set(float64(len(w.rows)))
-				return
-			}
+		chunk := w.fillFromQueue(make([]Row, 0, w.cfg.BatchSize))
+		if len(chunk) == 0 {
 			w.m.QueueLength.Set(float64(len(w.rows)))
-		default:
+			return
+		}
+		if err := w.appendRowsToWAL(chunk); err != nil {
+			w.carry = append(w.carry, chunk...)
+			w.m.QueueLength.Set(float64(len(w.rows)))
 			return
 		}
 	}
 }
 
-func (w *Writer) spillAll(ctx context.Context) {
+// spillAll empties the queue into the spool on the way out, so a cancelled
+// shutdown replays from disk rather than re-reading Docker from the last cursor.
+func (w *Writer) spillAll() {
 	if w.wal == nil {
 		return
 	}
-	var pending []Row
+	if len(w.carry) > 0 {
+		if err := w.appendRowsToWAL(w.carry); err != nil {
+			w.log.Error("wal spill failed during shutdown", "rows", len(w.carry), "error", err)
+		}
+		clear(w.carry)
+		w.carry = w.carry[:0]
+	}
 	for {
-		select {
-		case row, ok := <-w.rows:
-			if !ok {
-				goto flush
-			}
-			pending = append(pending, row)
-			if len(pending) >= w.cfg.BatchSize {
-				if err := w.appendRowsToWAL(pending); err != nil {
-					w.log.Error("wal spill failed during shutdown", "rows", len(pending), "error", err)
-					w.m.WalErrors.Inc()
-				}
-				pending = pending[:0]
-			}
-		default:
-			goto flush
+		chunk := w.fillFromQueue(make([]Row, 0, w.cfg.BatchSize))
+		if len(chunk) == 0 {
+			return
+		}
+		if err := w.appendRowsToWAL(chunk); err != nil {
+			w.log.Error("wal spill failed during shutdown", "rows", len(chunk), "error", err)
+			return
 		}
 	}
-flush:
-	if len(pending) > 0 {
-		if err := w.appendRowsToWAL(pending); err != nil {
-			w.log.Error("wal spill failed during shutdown", "rows", len(pending), "error", err)
-			w.m.WalErrors.Inc()
-		}
-	}
-	_ = ctx
 }
 
 func (w *Writer) updateWalMetrics() {
@@ -533,6 +663,14 @@ func (w *Writer) updateWalMetrics() {
 	}
 	w.m.WalBytes.Set(float64(w.wal.Bytes()))
 	w.m.WalRecords.Set(float64(w.wal.Records()))
+	// Derived from the spool rather than from the last insert: a successful
+	// write while the spool is still at capacity does not make it not full, and
+	// the wal_full alert is what tells an operator loss is possible.
+	if w.wal.Full() {
+		w.m.WalFull.Set(1)
+	} else {
+		w.m.WalFull.Set(0)
+	}
 }
 
 func (w *Writer) insert(ctx context.Context, batch []Row) error {
@@ -545,55 +683,71 @@ func (w *Writer) insert(ctx context.Context, batch []Row) error {
 	}
 	defer func() { _ = b.Close() }()
 
+	// One reused argument slice for the whole batch, because the driver's
+	// variadic Append would otherwise allocate a fresh one per row. Safe
+	// because Append copies each value into its column and keeps no reference
+	// to the slice; the maps it does hold onto until Send are never mutated.
+	v := w.values
 	for i := range batch {
 		row := &batch[i]
-		if err := b.Append(
-			row.Timestamp,
-			row.SeverityText,
-			row.SeverityNumber,
-			row.ServiceName,
-			row.Body,
-			row.ResourceAttributes,
-			row.LogAttributes,
-		); err != nil {
+		v[0] = row.Timestamp
+		v[1] = row.SeverityText
+		v[2] = row.SeverityNumber
+		v[3] = row.src.service
+		v[4] = row.Body
+		v[5] = row.src.attrs
+		v[6] = row.LogAttributes
+		if err := b.Append(v...); err != nil {
 			return err
 		}
 	}
 	return b.Send()
 }
 
+// mark is the newest position seen for one container within a batch.
+type mark struct {
+	id     string
+	ts     time.Time
+	hashes []uint64
+}
+
 // commit advances each container's cursor to the newest timestamp in the batch,
 // recording the fingerprints of every line sharing that timestamp so the
 // inclusive `since` overlap can be recognized on resume.
 func (w *Writer) commit(batch []Row) {
-	type mark struct {
-		id     string
-		ts     time.Time
-		hashes []uint64
-	}
+	clear(w.marks)
 
-	marks := make(map[string]*mark)
 	for i := range batch {
 		row := &batch[i]
-		if row.key == "" || row.Timestamp.IsZero() {
+		if row.src.name == "" || row.Timestamp.IsZero() {
 			continue
 		}
-		m, ok := marks[row.key]
+		m, ok := w.marks[row.src.name]
 		if !ok {
-			marks[row.key] = &mark{id: row.id, ts: row.Timestamp, hashes: []uint64{row.hash}}
+			w.marks[row.src.name] = mark{id: row.src.id, ts: row.Timestamp, hashes: []uint64{row.hash}}
 			continue
 		}
 		switch {
 		case row.Timestamp.After(m.ts):
-			m.id = row.id
+			m.id = row.src.id
 			m.ts = row.Timestamp
-			m.hashes = []uint64{row.hash}
+			m.hashes = append(m.hashes[:0], row.hash)
 		case row.Timestamp.Equal(m.ts):
+			// The store keeps only the newest MaxRecentHashes anyway, so a
+			// batch where every line shares one timestamp must not grow a
+			// slice the size of the batch to have it thrown away.
+			if len(m.hashes) >= cursor.MaxRecentHashes {
+				copy(m.hashes, m.hashes[1:])
+				m.hashes = m.hashes[:len(m.hashes)-1]
+			}
 			m.hashes = append(m.hashes, row.hash)
+		default:
+			continue
 		}
+		w.marks[row.src.name] = m
 	}
 
-	for key, m := range marks {
+	for key, m := range w.marks {
 		w.cur.Commit(key, m.id, m.ts, m.hashes)
 	}
 	w.m.Cursors.Set(float64(w.cur.Len()))
@@ -605,14 +759,14 @@ func (w *Writer) commit(batch []Row) {
 func (w *Writer) countLogErrors(batch []Row) {
 	for i := range batch {
 		if batch[i].SeverityNumber >= severity.NumberError {
-			w.m.ObserveLogError(batch[i].bucket, batch[i].job)
+			w.m.ObserveLogError(batch[i].src.bucket, batch[i].src.job)
 		}
 	}
 }
 
 // Close stops accepting rows. Run finishes once the queue drains.
 func (w *Writer) Close() {
-	w.closeOnce.Do(func() { close(w.rows) })
+	w.closeOnce.Do(func() { close(w.closing) })
 }
 
 // Wait blocks until Run has returned or ctx expires.

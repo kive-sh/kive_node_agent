@@ -11,7 +11,12 @@
 // and filters on ResourceAttributes['kive.allocation'].
 package enrich
 
-import "github.com/kive-sh/kive_node_agent/internal/dockerlogs"
+import (
+	"strings"
+	"unicode/utf8"
+
+	"github.com/kive-sh/kive_node_agent/internal/dockerlogs"
+)
 
 // Well-known attribute keys.
 const (
@@ -80,9 +85,19 @@ func Identity(c dockerlogs.Container) (bucket, job string) {
 	return c.Labels[LabelBucket], c.Labels[LabelJob]
 }
 
+// clip bounds an attribute value.
+//
+// Truncation copies rather than reslicing: a substring shares the original
+// string's bytes, so clipping a megabyte-long label to 512 bytes would still
+// hold the megabyte for as long as the row lives. It also backs off to a rune
+// boundary, so a clipped value stays valid UTF-8.
 func (o Options) clip(s string) string {
-	if o.MaxValueLength > 0 && len(s) > o.MaxValueLength {
-		return s[:o.MaxValueLength]
+	if o.MaxValueLength <= 0 || len(s) <= o.MaxValueLength {
+		return s
 	}
-	return s
+	end := o.MaxValueLength
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return strings.Clone(s[:end])
 }

@@ -10,10 +10,10 @@
 package cursor
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,8 +22,9 @@ import (
 	"time"
 )
 
-// maxRecentHashes bounds the dedupe window carried per container.
-const maxRecentHashes = 128
+// MaxRecentHashes bounds the dedupe window carried per container. Producers use
+// it to avoid building a window the store is only going to trim away.
+const MaxRecentHashes = 128
 
 // Cursor is the durable watermark for one container name.
 type Cursor struct {
@@ -47,6 +48,11 @@ type Options struct {
 	MaxAge time.Duration
 }
 
+// sweepInterval bounds how often the age-based eviction pass runs. It walks
+// every entry, and Commit is called once per container per acknowledged batch,
+// so running it unconditionally made commit cost grow with the container count.
+const sweepInterval = time.Minute
+
 // Store is a concurrency-safe set of cursors with atomic persistence.
 type Store struct {
 	path       string
@@ -55,18 +61,42 @@ type Store struct {
 
 	mu      sync.RWMutex
 	entries map[string]*Cursor
-	dirty   bool
+	// version counts commits. Flush compares it against flushed rather than
+	// clearing a boolean, because a commit landing between the snapshot and the
+	// clear would otherwise have its change forgotten and never persisted.
+	version   uint64
+	flushed   uint64
+	lastSweep time.Time
 	// degraded records that the cursor file cannot be written. The agent keeps
 	// running (losing only restart resumption), rather than refusing to ship
 	// logs because a volume is read-only.
 	degraded bool
+
+	// Everything below is owned by flushMu, which also serialises writers so
+	// two Flush calls cannot race on the same temporary file.
+	flushMu sync.Mutex
+	snap    []Cursor
+	buf     bytes.Buffer
+	enc     *json.Encoder
 }
 
 // HashLine fingerprints a log body for the dedupe window.
+//
+// FNV-1a is inlined rather than taken from hash/fnv because that path needs a
+// []byte, and converting every log body to one allocates a copy of the line on
+// the hottest path in the agent. The values are persisted in the cursor file, so
+// the algorithm is pinned by test.
 func HashLine(body string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(body))
-	return h.Sum64()
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(body); i++ {
+		h ^= uint64(body[i])
+		h *= prime64
+	}
+	return h
 }
 
 // Open loads the cursor file. A missing file is normal on first start. A
@@ -106,12 +136,12 @@ func Open(opts Options) (*Store, error) {
 		if c == nil || c.Name == "" {
 			continue
 		}
-		if len(c.RecentHash) > maxRecentHashes {
-			c.RecentHash = c.RecentHash[:maxRecentHashes]
+		if len(c.RecentHash) > MaxRecentHashes {
+			c.RecentHash = c.RecentHash[:MaxRecentHashes]
 		}
 		s.entries[c.Name] = c
 	}
-	s.evictLocked()
+	s.evictLocked(time.Now())
 	return s, nil
 }
 
@@ -135,6 +165,8 @@ func (s *Store) Commit(name, id string, ts time.Time, hashes []uint64) {
 	if name == "" || ts.IsZero() {
 		return
 	}
+	now := time.Now()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -152,9 +184,9 @@ func (s *Store) Commit(name, id string, ts time.Time, hashes []uint64) {
 		c.RecentHash = trimHashes(append(c.RecentHash, hashes...))
 	}
 	c.ID = id
-	c.UpdatedAt = time.Now()
-	s.dirty = true
-	s.evictLocked()
+	c.UpdatedAt = now
+	s.version++
+	s.evictLocked(now)
 }
 
 // Seen reports whether a line was already written. Only an exact (timestamp,
@@ -192,36 +224,51 @@ func (s *Store) Degraded() bool {
 // Flush writes the cursor file atomically: temp file, fsync, rename, then fsync
 // the directory. A reader therefore sees either the old file or the new one,
 // never a partial write.
+//
+// It runs on a one-second timer for the life of the process, so the snapshot
+// slice and the encode buffer are reused rather than reallocated: with a few
+// hundred containers each carrying a dedupe window, marshalling fresh every
+// second is hundreds of kilobytes of garbage per second for a file that usually
+// has not changed much.
 func (s *Store) Flush() error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
 	s.mu.Lock()
-	if !s.dirty {
+	version := s.version
+	if version == s.flushed {
 		s.mu.Unlock()
 		return nil
 	}
-	list := make([]*Cursor, 0, len(s.entries))
+	s.snap = s.snap[:0]
 	for _, c := range s.entries {
-		clone := *c
-		list = append(list, &clone)
+		// A shallow copy is enough. RecentHash is shared with the live cursor,
+		// but Commit only ever appends past this length or replaces the slice
+		// wholesale, so the elements encoded below are never rewritten.
+		s.snap = append(s.snap, *c)
 	}
 	s.mu.Unlock()
 
-	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	sort.Slice(s.snap, func(i, j int) bool { return s.snap[i].Name < s.snap[j].Name })
 
-	data, err := json.Marshal(list)
-	if err != nil {
+	s.buf.Reset()
+	if s.enc == nil {
+		s.enc = json.NewEncoder(&s.buf)
+	}
+	if err := s.enc.Encode(s.snap); err != nil {
 		return fmt.Errorf("cursor: marshal: %w", err)
 	}
 
 	dir := filepath.Dir(s.path)
-	tmp, err := os.CreateTemp(dir, ".cursors-*.tmp")
+	tmpName := s.path + ".tmp"
+	tmp, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		s.markDegraded()
 		return fmt.Errorf("cursor: create temp in %s: %w", dir, err)
 	}
-	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
 
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := tmp.Write(s.buf.Bytes()); err != nil {
 		_ = tmp.Close()
 		s.markDegraded()
 		return fmt.Errorf("cursor: write temp: %w", err)
@@ -245,7 +292,9 @@ func (s *Store) Flush() error {
 	}
 
 	s.mu.Lock()
-	s.dirty = false
+	// Only the version that was actually written is marked flushed, so a commit
+	// that landed while this one was in flight still forces the next flush.
+	s.flushed = version
 	s.degraded = false
 	s.mu.Unlock()
 	return nil
@@ -258,11 +307,15 @@ func (s *Store) markDegraded() {
 }
 
 // evictLocked keeps the file bounded. Callers hold the write lock.
-func (s *Store) evictLocked() {
-	cutoff := time.Now().Add(-s.maxAge)
-	for name, c := range s.entries {
-		if !c.UpdatedAt.IsZero() && c.UpdatedAt.Before(cutoff) {
-			delete(s.entries, name)
+func (s *Store) evictLocked(now time.Time) {
+	overCapacity := len(s.entries) > s.maxEntries
+	if overCapacity || now.Sub(s.lastSweep) >= sweepInterval {
+		s.lastSweep = now
+		cutoff := now.Add(-s.maxAge)
+		for name, c := range s.entries {
+			if !c.UpdatedAt.IsZero() && c.UpdatedAt.Before(cutoff) {
+				delete(s.entries, name)
+			}
 		}
 	}
 	if len(s.entries) <= s.maxEntries {
@@ -283,12 +336,12 @@ func (s *Store) evictLocked() {
 }
 
 func trimHashes(h []uint64) []uint64 {
-	if len(h) <= maxRecentHashes {
+	if len(h) <= MaxRecentHashes {
 		out := make([]uint64, len(h))
 		copy(out, h)
 		return out
 	}
-	out := make([]uint64, maxRecentHashes)
-	copy(out, h[len(h)-maxRecentHashes:])
+	out := make([]uint64, MaxRecentHashes)
+	copy(out, h[len(h)-MaxRecentHashes:])
 	return out
 }

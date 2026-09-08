@@ -69,9 +69,14 @@ func run(args []string) error {
 		"client_address", cfg.ClientAddress,
 		"wal_dir", cfg.WALDir,
 		"wal_max_mb", cfg.WALMaxMB,
+		"worst_case_buffer_mb", cfg.WorstCaseBufferBytes()/(1024*1024),
 	)
+	warnIfBuffersExceedBudget(cfg, log)
 
 	m := metrics.New()
+	if err := m.RegisterDroppedLogRecords(func() float64 { return float64(handler.Dropped()) }); err != nil {
+		return err
+	}
 
 	// The HTTP surface comes up first and reports 503, so a scraper or an
 	// operator can see the agent exists and why it is not ready yet.
@@ -85,8 +90,30 @@ func run(args []string) error {
 		_ = statusSrv.Shutdown(shutdownCtx)
 	}()
 
+	// One goroutine owns the OS signal channel for the whole process, and both
+	// startup and the steady state watch what it publishes. Registering the
+	// handler only after ClickHouse is reachable left up to two minutes during
+	// which a SIGTERM killed the agent outright, and left nothing able to
+	// interrupt a dial to an unreachable server; handing the channel between two
+	// listeners instead would race a signal arriving exactly at the handover.
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancelStartup()
+
+	firstSignal := make(chan os.Signal, 1)
+	go func() {
+		sig := <-signals
+		cancelStartup()
+		firstSignal <- sig
+		// A second signal means an operator is out of patience. Stop
+		// immediately rather than finishing the flush.
+		<-signals
+		log.Warn("second signal received, exiting immediately")
+		os.Exit(1)
+	}()
 
 	docker, err := client.NewClientWithOpts(
 		client.WithHost(cfg.DockerHost),
@@ -139,6 +166,11 @@ func run(args []string) error {
 			} else {
 				m.WalCapacityBytes.Set(float64(cfg.WALMaxMB) * 1024 * 1024)
 				log.Info("wal ready", "dir", cfg.WALDir, "max_mb", cfg.WALMaxMB, "records", spool.Records())
+				if discarded := spool.Discarded(); discarded > 0 {
+					m.WalErrors.Inc()
+					log.Warn("wal recovery could not read part of the spool; those lines are lost",
+						"bytes", discarded)
+				}
 			}
 		}
 	}
@@ -183,6 +215,10 @@ func run(args []string) error {
 		BatchSize:    cfg.BatchSize,
 		BatchTimeout: cfg.BatchTimeout,
 		Timeout:      cfg.CHTimeout,
+		// Sized against the tail limit rather than fixed: the cache exists to
+		// serve live containers, and each entry holds a clipped copy of every
+		// Docker label the container carries.
+		MaxContainers: cfg.MaxTails * 4,
 		Enrich: enrich.Options{
 			HostName:       cfg.HostName,
 			ClientAddress:  cfg.ClientAddress,
@@ -197,6 +233,7 @@ func run(args []string) error {
 		MaxLineBytes:   cfg.MaxLineBytes,
 		LogPerSecond:   cfg.LogPerSecond,
 		LogBurst:       cfg.LogBurst,
+		MaxLabelLength: cfg.MaxLabelLength,
 	}, cursors, writer, m, log)
 
 	statusSrv.AddCheck("clickhouse", writer.Healthy)
@@ -234,19 +271,9 @@ func run(args []string) error {
 	statusSrv.SetReady(true)
 	log.Info("agent ready", "listen", cfg.Listen)
 
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	sig := <-signals
+	sig := <-firstSignal
 	log.Info("shutting down", "signal", sig.String())
 	statusSrv.SetReady(false)
-
-	// A second signal means an operator is out of patience. Stop immediately
-	// rather than finishing the flush.
-	go func() {
-		<-signals
-		log.Warn("second signal received, exiting immediately")
-		os.Exit(1)
-	}()
 
 	shutdown(shutdownParams{
 		writer:         writer,
@@ -341,6 +368,31 @@ func flushCursors(ctx context.Context, cursors *cursor.Store, spool *wal.Log, in
 			}
 		}
 	}
+}
+
+// warnIfBuffersExceedBudget reports flag combinations the memory budget cannot
+// absorb.
+//
+// The individual limits are each validated, but nothing checks their product,
+// and the product is what has to fit in the cgroup. It is a warning rather than
+// a refusal because the ceiling assumes every queued line is at the maximum
+// length, which real logs never manage, so a config that trips this can still be
+// the right one for a deployment that knows its lines are short.
+func warnIfBuffersExceedBudget(cfg *config.Config, log *slog.Logger) {
+	if cfg.MemoryLimitMB <= 0 {
+		return
+	}
+	worst := cfg.WorstCaseBufferBytes()
+	budget := int64(cfg.MemoryLimitMB) * 1024 * 1024
+	if worst <= budget {
+		return
+	}
+	log.Warn("the configured limits permit more buffered log data than the memory budget",
+		"worst_case_mb", worst/(1024*1024),
+		"memory_limit_mb", cfg.MemoryLimitMB,
+		"remedy", "lower --write-queue-size, --max-line-bytes, --batch-size or --max-tails; "+
+			"the ceiling assumes every queued line is at --max-line-bytes, which is unlikely, "+
+			"but a burst of long lines would be met by the OOM killer")
 }
 
 // applyMemoryLimit sets a Go soft memory limit below the cgroup ceiling when

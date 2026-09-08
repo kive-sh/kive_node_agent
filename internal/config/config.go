@@ -274,6 +274,23 @@ func (c *Config) finalize() error {
 // so this check is what keeps the schema statements injection-free.
 var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// WorstCaseBufferBytes is how much log data the bounded buffers can hold if
+// every line arrives at the maximum length.
+//
+// It is a ceiling, not a forecast: real lines are a few hundred bytes, so the
+// steady state is a small fraction of this. It is worth computing anyway because
+// the limits do not constrain each other, and their product is what decides
+// whether the agent fits in its cgroup. --write-queue-size 8192 with
+// --max-line-bytes 1048576 permits an eight gigabyte queue, which no memory
+// budget absorbs, and nothing else would tell the operator before the OOM killer
+// did.
+func (c *Config) WorstCaseBufferBytes() int64 {
+	rows := int64(c.WriteQueueSize) + // queued and waiting for an insert
+		2*int64(c.BatchSize) + // the batch in flight, and the carry behind it
+		2*int64(c.MaxTails) // one line accumulator per stream per tail
+	return rows * int64(c.MaxLineBytes)
+}
+
 // Password reads the ClickHouse password from disk. It is deliberately not a
 // flag or environment variable: those show up in `docker inspect`.
 func (c *Config) Password() (string, error) {

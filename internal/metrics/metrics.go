@@ -171,6 +171,21 @@ func New() *Metrics {
 	return m
 }
 
+// RegisterDroppedLogRecords publishes the agent's own dropped-log tally.
+//
+// The log handler rate limits its output, and until this was wired up the count
+// of what it discarded existed only in memory: an operator reading /metrics
+// during an incident had no way to tell a quiet agent from one whose
+// diagnostics were being thrown away. A CounterFunc reads the handler's counter
+// at scrape time, which avoids this package importing the logger for one number.
+func (m *Metrics) RegisterDroppedLogRecords(count func() float64) error {
+	return m.Registry.Register(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "own_log_records_dropped_total",
+		Help:      "The agent's own log records discarded by its output rate limiter.",
+	}, count))
+}
+
 // ObserveLogError increments the collector-compatible error counter. Empty
 // labels become "unknown", matching the count connector's default_value.
 func (m *Metrics) ObserveLogError(bucket, job string) {

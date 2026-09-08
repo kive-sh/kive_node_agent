@@ -135,7 +135,12 @@ Counters: `log_lines_read_total`, `log_lines_written_total`,
 `tail_starts_total`, `tail_reconnects_total`, `containers_refused_total`,
 `docker_events_total{type}`, `docker_event_stream_errors_total`,
 `cursor_persist_errors_total`, `wal_records_written_total`,
-`wal_records_replayed_total`, `wal_errors_total`.
+`wal_records_replayed_total`, `wal_errors_total`,
+`own_log_records_dropped_total`.
+
+`own_log_records_dropped_total` counts the agent's *own* log records that its
+output rate limiter discarded. A non-zero rate means the agent is being noisier
+than its budget allows and you are not seeing all of it.
 
 Gauges: `tails`, `containers_unsupported`, `catchup`, `write_queue_length`,
 `write_queue_capacity`, `write_queue_blocked`, `write_stalled_seconds`,
@@ -167,7 +172,7 @@ anything starts, so a bad value is an immediate non-zero exit.
 | `--batch-size` / `--batch-timeout` | `2000` / `2s` | |
 | `--container-allowlist` | empty | regex against `/docker/<name>` |
 | `--max-tails`, `--write-queue-size`, `--log-per-second`, `--log-burst` | derived | scale with the cgroup limit |
-| `--max-line-bytes` / `--max-label-length` | `16384` / `512` | |
+| `--max-line-bytes` / `--max-label-length` | `16384` / `512` | raising the line cap multiplies through every buffer; see below |
 | `--client-address` | detected worker IP | becomes `LogAttributes['client.address']` |
 | `--cursor-path` | `/data/cursors.json` | |
 | `--wal-dir` | `<cursor-dir>/wal` | on-disk overflow spool |
@@ -177,6 +182,14 @@ anything starts, so a bad value is an immediate non-zero exit.
 
 Connections use the worker IP with `ServerName` unset, because kive issues
 certificates carrying IP SANs.
+
+Each limit is validated on its own, but what has to fit in the cgroup is their
+product: `--max-line-bytes` multiplies the write queue, the in-flight batch and
+every tail's line accumulator. The startup log reports the resulting ceiling as
+`worst_case_buffer_mb` and warns when it exceeds the memory budget. It is a
+ceiling rather than a forecast — real lines are a few hundred bytes, so the
+steady state is a small fraction of it — which is why the agent warns instead of
+refusing to start.
 
 ## Log drivers
 

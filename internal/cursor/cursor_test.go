@@ -104,8 +104,8 @@ func TestRecentHashesAreBounded(t *testing.T) {
 	s.Commit("svc", "id1", ts, hashes)
 
 	c, _ := s.Get("svc")
-	if len(c.RecentHash) != maxRecentHashes {
-		t.Fatalf("RecentHash length = %d, want %d", len(c.RecentHash), maxRecentHashes)
+	if len(c.RecentHash) != MaxRecentHashes {
+		t.Fatalf("RecentHash length = %d, want %d", len(c.RecentHash), MaxRecentHashes)
 	}
 	// The most recent entries are the ones a resume will encounter.
 	if !s.Seen("svc", ts, 499) {
