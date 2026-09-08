@@ -183,6 +183,10 @@ func run(args []string) error {
 		BatchSize:    cfg.BatchSize,
 		BatchTimeout: cfg.BatchTimeout,
 		Timeout:      cfg.CHTimeout,
+		// Sized against the tail limit rather than fixed: the cache exists to
+		// serve live containers, and each entry holds a clipped copy of every
+		// Docker label the container carries.
+		MaxContainers: cfg.MaxTails * 4,
 		Enrich: enrich.Options{
 			HostName:       cfg.HostName,
 			ClientAddress:  cfg.ClientAddress,
