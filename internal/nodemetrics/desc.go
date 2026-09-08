@@ -78,4 +78,9 @@ var (
 		"1 when host procfs was read successfully on the last scrape, 0 otherwise",
 		nil, nil,
 	)
+	nodeInfo = prometheus.NewDesc(
+		"node_info",
+		"Meta information about the node",
+		[]string{"hostname", "kernel_version", "machine_id", "agent_version"}, nil,
+	)
 )

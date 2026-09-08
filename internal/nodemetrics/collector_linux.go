@@ -39,9 +39,25 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- nodeDiskWriteTime
 	ch <- nodeDiskIOTime
 	ch <- nodeMetricsUp
+	ch <- nodeInfo
+}
+
+func (c *Collector) emitNodeInfo(ch chan<- prometheus.Metric) {
+	info := readNodeInfo(c.procRoot)
+	ch <- prometheus.MustNewConstMetric(
+		nodeInfo,
+		prometheus.GaugeValue,
+		1,
+		info.Hostname,
+		info.KernelVersion,
+		info.MachineID,
+		info.AgentVersion,
+	)
 }
 
 func (c *Collector) Collect(ch chan<- prometheus.Metric) {
+	c.emitNodeInfo(ch)
+
 	sample, err := readHostSample(c.procRoot)
 	if err != nil {
 		c.log.Warn("node metrics collection failed", "proc_root", c.procRoot, "err", err)

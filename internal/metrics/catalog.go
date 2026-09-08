@@ -73,6 +73,7 @@ func NodeMetricNames() []string {
 		"node_resources_disk_write_time_seconds_total",
 		"node_resources_disk_io_time_seconds_total",
 		"kive_node_agent_node_metrics_up",
+		"node_info",
 	}
 }
 

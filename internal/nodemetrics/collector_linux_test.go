@@ -18,6 +18,24 @@ import (
 	"github.com/prometheus/procfs/blockdevice"
 )
 
+func TestReadNodeInfoFromFixtures(t *testing.T) {
+	root := filepath.Join("testdata", "proc")
+	info := readNodeInfo(root)
+
+	if info.Hostname != "kive-worker-test" {
+		t.Fatalf("hostname = %q, want kive-worker-test", info.Hostname)
+	}
+	if info.KernelVersion != "6.12.0-55.fc44.x86_64" {
+		t.Fatalf("kernel_version = %q, want 6.12.0-55.fc44.x86_64", info.KernelVersion)
+	}
+	if info.MachineID != "aabbccddeeff00112233445566778899" {
+		t.Fatalf("machine_id = %q, want aabbccddeeff00112233445566778899", info.MachineID)
+	}
+	if info.AgentVersion == "" {
+		t.Fatal("agent_version must not be empty")
+	}
+}
+
 func TestReadHostSampleFromFixtures(t *testing.T) {
 	root := filepath.Join("testdata", "proc")
 	sample, err := readHostSample(root)
@@ -79,6 +97,14 @@ func TestCollectorEmitsNodeResourceMetrics(t *testing.T) {
 	}
 
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(`
+		# HELP node_info Meta information about the node
+		# TYPE node_info gauge
+		node_info{agent_version="dev",hostname="kive-worker-test",kernel_version="6.12.0-55.fc44.x86_64",machine_id="aabbccddeeff00112233445566778899"} 1
+	`), "node_info"); err != nil {
+		t.Fatalf("node_info diff:\n%s", err)
+	}
+
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(`
 		# HELP kive_node_agent_node_metrics_up 1 when host procfs was read successfully on the last scrape, 0 otherwise
 		# TYPE kive_node_agent_node_metrics_up gauge
 		kive_node_agent_node_metrics_up 1
@@ -92,6 +118,42 @@ func TestCollectorReportsZeroWhenProcMissing(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if err := reg.Register(NewCollector("/nonexistent/proc/root", log)); err != nil {
 		t.Fatal(err)
+	}
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var nodeInfoFound bool
+	for _, mf := range families {
+		if mf.GetName() != "node_info" {
+			continue
+		}
+		nodeInfoFound = true
+		if len(mf.GetMetric()) != 1 {
+			t.Fatalf("node_info series = %d, want 1", len(mf.GetMetric()))
+		}
+		labels := mf.GetMetric()[0].GetLabel()
+		got := map[string]string{}
+		for _, l := range labels {
+			got[l.GetName()] = l.GetValue()
+		}
+		if got["agent_version"] != "dev" {
+			t.Fatalf("agent_version = %q, want dev", got["agent_version"])
+		}
+		if got["kernel_version"] != "" {
+			t.Fatalf("kernel_version = %q, want empty", got["kernel_version"])
+		}
+		if got["machine_id"] != "" {
+			t.Fatalf("machine_id = %q, want empty", got["machine_id"])
+		}
+		if got["hostname"] == "" {
+			t.Fatal("hostname must fall back to os.Hostname() when proc files are missing")
+		}
+	}
+	if !nodeInfoFound {
+		t.Fatal("node_info missing when proc root is absent")
 	}
 
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(`

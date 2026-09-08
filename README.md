@@ -176,6 +176,8 @@ Coroot-compatible node resource series for existing kive dashboards and alerts:
 - `node_resources_cpu_logical_cores`
 - `node_resources_memory_{total,free,available,cached}_bytes`
 - `node_resources_disk_{reads,writes,read_bytes,written_bytes,read_time_seconds,write_time_seconds,io_time_seconds}_total{device}`
+- `node_info{hostname,kernel_version,machine_id,agent_version}` — gauge `1` on every
+  scrape; unknown host fields are empty strings so dashboard joins stay stable
 
 Host metrics require the container to see the worker's `/proc`. Use **`pid:
 host`** (recommended) or bind-mount `/proc:/host/proc:ro` with
