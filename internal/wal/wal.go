@@ -346,26 +346,61 @@ func (l *Log) PeekBlock() (Block, bool, error) {
 		return Block{}, false, nil
 	}
 
-	frame, err := l.readFrameAtLocked(l.ackSegment, l.ackOffset)
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			// The counts disagree with the spool. Trust the spool: a stuck
-			// non-zero record count would make the run loop peek forever.
+	// The pointer can sit at the end of a segment that is still on disk, because
+	// deleting a drained segment is allowed to fail and a full or read-only
+	// volume is exactly the situation the spool exists for. Reading there gives
+	// EOF, so step to the next segment instead of concluding the spool is empty
+	// and dropping everything behind it.
+	for {
+		frame, err := l.readFrameAtLocked(l.ackSegment, l.ackOffset)
+		if err == nil {
+			block, records, err := l.decodeBlockLocked(frame)
+			if err != nil {
+				return Block{}, false, err
+			}
+			l.pendingFrame = len(frame)
+			l.pendingRecords = records
+			return block, true, nil
+		}
+		if !errors.Is(err, io.EOF) {
+			return Block{}, false, err
+		}
+		if !l.skipExhaustedSegmentLocked() {
+			// Nothing else on disk, so the counts are what is wrong. Trust the
+			// spool: a stuck non-zero record count makes the run loop peek
+			// forever.
 			l.liveBytes = 0
 			l.recordCount = 0
 			l.full = false
 			return Block{}, false, nil
 		}
-		return Block{}, false, err
 	}
+}
 
-	block, records, err := l.decodeBlockLocked(frame)
+// skipExhaustedSegmentLocked moves the ack pointer to the oldest segment after
+// the current one, reporting whether there was one. Each call strictly advances
+// ackSegment, so a caller can loop on it.
+func (l *Log) skipExhaustedSegmentLocked() bool {
+	segs, err := listSegments(l.dir)
 	if err != nil {
-		return Block{}, false, err
+		return false
 	}
-	l.pendingFrame = len(frame)
-	l.pendingRecords = records
-	return block, true, nil
+	for _, seg := range segs {
+		if seg <= l.ackSegment {
+			continue
+		}
+		stale := segmentPath(l.dir, l.ackSegment)
+		if l.readSegment == l.ackSegment {
+			l.closeReadLocked()
+		}
+		l.ackSegment = seg
+		l.ackOffset = 0
+		// Retry the delete that presumably failed. Best effort: the pointer has
+		// already moved past it, and the accounting no longer counts its bytes.
+		_ = os.Remove(stale)
+		return true
+	}
+	return false
 }
 
 // AckBlock consumes the block last returned by PeekBlock.

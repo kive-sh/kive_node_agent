@@ -464,6 +464,57 @@ func TestASingleLineTooLargeForAFrameIsClippedNotStranded(t *testing.T) {
 	}
 }
 
+// Deleting a drained segment can fail: a full or read-only volume is exactly
+// the situation the spool exists for. That leaves the ack pointer at the end of
+// a segment that is still on disk, and reading there returns EOF. Treating that
+// EOF as "the spool is empty" would discard every block in the segments after
+// it.
+func TestExhaustedSegmentThatCouldNotBeDeletedDoesNotDiscardTheRest(t *testing.T) {
+	l, dir := openTestLog(t, 1<<20)
+	defer func() { _ = l.Close() }()
+
+	ts := time.Now()
+	body := strings.Repeat("q", 512)
+	for i := 0; i < 40; i++ {
+		if err := l.Append(Block{Lines: []dockerlogs.Line{
+			testLine("svc", body+strconv.Itoa(i), ts.Add(time.Duration(i)))}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segs, err := listSegments(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(segs) < 2 {
+		t.Fatalf("segments = %v, want the spool to have rolled", segs)
+	}
+
+	// Stand in for a failed unlink: the pointer is at the end of segment one and
+	// the file is still there.
+	size, err := segmentSize(segmentPath(dir, segs[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.mu.Lock()
+	l.ackSegment = segs[0]
+	l.ackOffset = size
+	l.mu.Unlock()
+
+	block, ok, err := l.PeekBlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Fatal("PeekBlock reported the spool empty; every block in the later segments was just dropped")
+	}
+	if len(block.Lines) == 0 {
+		t.Fatal("PeekBlock returned an empty block")
+	}
+	if err := l.AckBlock(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Acking used to rescan and decode every live segment, which made replay
 // quadratic and allocated the whole spool. The counts must be maintained by
 // arithmetic instead.
