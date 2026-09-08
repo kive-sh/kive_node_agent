@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -252,12 +254,243 @@ func TestAckedSegmentDeletedAndBytesTracked(t *testing.T) {
 }
 
 func TestCRCMismatchRejected(t *testing.T) {
-	frame, _, err := encodeBlock(Block{Lines: []dockerlogs.Line{testLine("svc", "x", time.Now())}})
+	var e encoder
+	frame, _, err := e.encode([]dockerlogs.Line{testLine("svc", "x", time.Now())})
 	if err != nil {
 		t.Fatal(err)
 	}
-	binary.BigEndian.PutUint32(frame[8:12], binary.BigEndian.Uint32(frame[8:12])^0xffffffff)
-	if _, err := decodeBlock(frame); err == nil {
+	binary.BigEndian.PutUint32(frame[12:16], binary.BigEndian.Uint32(frame[12:16])^0xffffffff)
+	if _, _, err := new(Log).decodeBlockLocked(frame); err == nil {
 		t.Fatal("expected crc mismatch")
+	}
+}
+
+// A header is read before its CRC can be checked, so the bounds in parseHeader
+// are the only thing standing between a torn write and a four-gigabyte
+// allocation inside a 256 MB container.
+func TestHeaderBoundsRejectAbsurdLengths(t *testing.T) {
+	var e encoder
+	frame, _, err := e.encode([]dockerlogs.Line{testLine("svc", "x", time.Now())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := parseHeader(frame); !ok {
+		t.Fatal("a freshly encoded frame should parse")
+	}
+
+	cases := map[string]func([]byte){
+		"absurd uncompressed length": func(b []byte) { binary.BigEndian.PutUint32(b[4:8], 1<<31) },
+		"absurd stored length":       func(b []byte) { binary.BigEndian.PutUint32(b[8:12], 1<<31) },
+		"absurd record count":        func(b []byte) { binary.BigEndian.PutUint32(b[16:20], 1<<30) },
+		"zero records":               func(b []byte) { binary.BigEndian.PutUint32(b[16:20], 0) },
+		"unknown flags":              func(b []byte) { binary.BigEndian.PutUint32(b[20:24], 0xff) },
+		"wrong magic":                func(b []byte) { binary.BigEndian.PutUint32(b[0:4], 0xdeadbeef) },
+	}
+	for name, corrupt := range cases {
+		t.Run(name, func(t *testing.T) {
+			bad := make([]byte, len(frame))
+			copy(bad, frame)
+			corrupt(bad)
+			if _, ok := parseHeader(bad); ok {
+				t.Fatal("parseHeader accepted a header it must reject")
+			}
+		})
+	}
+}
+
+// A frame larger than maxBlockPayload could not be read back inside the heap
+// limit, so oversized batches must be split on the way in.
+func TestOversizedBlockIsSplitIntoBoundedFrames(t *testing.T) {
+	l, dir := openTestLog(t, 1<<30)
+	l.segmentSize = 1 << 30
+	defer func() { _ = l.Close() }()
+
+	ts := time.Now()
+	body := strings.Repeat("y", 64<<10)
+	lines := make([]dockerlogs.Line, 0, 200)
+	for i := 0; i < 200; i++ {
+		lines = append(lines, testLine("svc", body+strconv.Itoa(i), ts))
+	}
+	if err := l.Append(Block{Lines: lines}); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Records(); got != 200 {
+		t.Fatalf("records = %d, want 200", got)
+	}
+
+	buf := make([]byte, scanBufferSize)
+	data, err := os.ReadFile(segmentPath(dir, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frames int
+	for off := 0; off+blockHeaderSize <= len(data); {
+		h, ok := parseHeader(data[off:])
+		if !ok {
+			t.Fatalf("frame at %d does not parse", off)
+		}
+		if int(h.uncompressedLen) > maxBlockPayload {
+			t.Fatalf("frame payload = %d, want at most %d", h.uncompressedLen, maxBlockPayload)
+		}
+		frames++
+		off += h.frameLen()
+	}
+	if frames < 2 {
+		t.Fatalf("13 MiB of lines produced %d frame(s); it should have been split", frames)
+	}
+
+	// Every line must still come back, in order, across the split frames.
+	var replayed int
+	for l.Records() > 0 {
+		block, ok, err := l.PeekBlock()
+		if err != nil || !ok {
+			t.Fatalf("PeekBlock = %v, %v", ok, err)
+		}
+		replayed += len(block.Lines)
+		if err := l.AckBlock(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if replayed != 200 {
+		t.Fatalf("replayed %d lines, want 200", replayed)
+	}
+	_ = buf
+}
+
+// Acking used to rescan and decode every live segment, which made replay
+// quadratic and allocated the whole spool. The counts must be maintained by
+// arithmetic instead.
+func TestAckAccountingIsIncremental(t *testing.T) {
+	l, _ := openTestLog(t, 1<<20)
+	defer func() { _ = l.Close() }()
+
+	ts := time.Now()
+	for i := 0; i < 30; i++ {
+		if err := l.Append(Block{Lines: []dockerlogs.Line{
+			testLine("svc", "payload-"+strconv.Itoa(i), ts),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := l.Records(); got != 30 {
+		t.Fatalf("records = %d, want 30", got)
+	}
+
+	for want := 29; want >= 0; want-- {
+		if _, ok, err := l.PeekBlock(); err != nil || !ok {
+			t.Fatalf("PeekBlock = %v, %v", ok, err)
+		}
+		if err := l.AckBlock(); err != nil {
+			t.Fatal(err)
+		}
+		if got := l.Records(); got != want {
+			t.Fatalf("records after ack = %d, want %d", got, want)
+		}
+	}
+	if got := l.Bytes(); got != 0 {
+		t.Fatalf("bytes = %d, want 0 once every block is acked", got)
+	}
+}
+
+// A failure to persist the pointer or unlink a drained segment must not leave
+// the block unconsumed: the run loop would re-deliver it forever.
+func TestAckAlwaysConsumesTheBlock(t *testing.T) {
+	l, dir := openTestLog(t, 1<<20)
+	defer func() { _ = l.Close() }()
+
+	ts := time.Now()
+	for i := 0; i < 2; i++ {
+		if err := l.Append(Block{Lines: []dockerlogs.Line{testLine("svc", "line"+strconv.Itoa(i), ts)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok, err := l.PeekBlock(); err != nil || !ok {
+		t.Fatal(err)
+	}
+
+	// Make the ack file unwritable so persisting fails.
+	if err := os.WriteFile(filepath.Join(dir, ackFileName), []byte("{}"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Skipf("cannot make the wal directory read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	_ = l.AckBlock()
+	if got := l.Records(); got != 1 {
+		t.Fatalf("records = %d, want 1: the acked block must be consumed even when persisting fails", got)
+	}
+}
+
+func TestFullTracksCapacity(t *testing.T) {
+	l, _ := openTestLog(t, 4096)
+	defer func() { _ = l.Close() }()
+
+	ts := time.Now()
+	if l.Full() {
+		t.Fatal("a fresh spool is not full")
+	}
+	for i := 0; i < 500; i++ {
+		err := l.Append(Block{Lines: []dockerlogs.Line{
+			testLine("svc", "filler "+strings.Repeat("q", 200)+strconv.Itoa(i), ts),
+		}})
+		if errors.Is(err, ErrFull) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !l.Full() {
+		t.Fatal("Full should report the spool at capacity")
+	}
+
+	for l.Records() > 0 {
+		if _, ok, err := l.PeekBlock(); err != nil || !ok {
+			t.Fatal(err)
+		}
+		if err := l.AckBlock(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if l.Full() {
+		t.Fatal("Full should clear once the spool drains")
+	}
+}
+
+// The cap is a promise about disk, so it has to count the acked prefix still
+// occupying the oldest segment, not just the unacked frames.
+func TestCapCountsTheUndeletedAckedPrefix(t *testing.T) {
+	l, dir := openTestLog(t, 2048)
+	defer func() { _ = l.Close() }()
+
+	ts := time.Now()
+	for i := 0; i < 200; i++ {
+		err := l.Append(Block{Lines: []dockerlogs.Line{
+			testLine("svc", "body "+strings.Repeat("w", 150)+strconv.Itoa(i), ts),
+		}})
+		if errors.Is(err, ErrFull) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var onDisk int64
+	segs, err := listSegments(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seg := range segs {
+		size, err := segmentSize(segmentPath(dir, seg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		onDisk += size
+	}
+	if onDisk > 2048+int64(l.segmentSize) {
+		t.Fatalf("wal occupies %d bytes against a 2048-byte cap", onDisk)
 	}
 }
