@@ -9,7 +9,7 @@ import (
 	"sync"
 )
 
-// Stream names recorded as LogAttributes["log.iostream"].
+// Stream names written to the ClickHouse Stream column.
 const (
 	StreamStdout = "stdout"
 	StreamStderr = "stderr"

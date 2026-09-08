@@ -7,7 +7,7 @@ import (
 )
 
 func testConfig() Config {
-	return Config{Database: "otel", Table: "otel_logs"}
+	return Config{Database: "kive", Table: "logs"}
 }
 
 // Binding the session to the target database deadlocks the bootstrap: on a
@@ -30,7 +30,7 @@ func TestConnectionIsNotBoundToTheTargetDatabase(t *testing.T) {
 }
 
 func TestQualifiedTableIsQuoted(t *testing.T) {
-	if got, want := testConfig().QualifiedTable(), "`otel`.`otel_logs`"; got != want {
+	if got, want := testConfig().QualifiedTable(), "`kive`.`logs`"; got != want {
 		t.Fatalf("QualifiedTable = %s, want %s", got, want)
 	}
 }
@@ -45,9 +45,13 @@ func TestLogsDDLCarriesTheObserveContract(t *testing.T) {
 		"`Body` String",
 		"`SeverityText` LowCardinality(String)",
 		"`SeverityNumber` UInt8",
-		"`ServiceName` LowCardinality(String)",
-		"`ResourceAttributes` Map(LowCardinality(String), String)",
-		"`LogAttributes` Map(LowCardinality(String), String)",
+		"`Bucket` LowCardinality(String)",
+		"`Job` LowCardinality(String)",
+		"`Allocation` LowCardinality(String)",
+		"`Host` LowCardinality(String)",
+		"`Container` LowCardinality(String)",
+		"`SourceIP` LowCardinality(String)",
+		"`Stream` LowCardinality(String)",
 	} {
 		if !strings.Contains(ddl, column) {
 			t.Errorf("DDL is missing %q", column)
@@ -55,45 +59,35 @@ func TestLogsDDLCarriesTheObserveContract(t *testing.T) {
 	}
 }
 
-// Reusing the exporter's exact schema is what makes an existing table, created
-// by the old collector, a no-op rather than a conflict.
-func TestLogsDDLMatchesTheExporterSchema(t *testing.T) {
+func TestLogsDDLUsesNativeMergeTreeLayout(t *testing.T) {
 	ddl := LogsDDL(testConfig())
 
 	for _, fragment := range []string{
-		"CREATE TABLE IF NOT EXISTS `otel`.`otel_logs`",
+		"CREATE TABLE IF NOT EXISTS `kive`.`logs`",
 		"ENGINE = MergeTree",
 		"PARTITION BY toDate(Timestamp)",
-		"ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)",
+		"ORDER BY (Allocation, Job, Timestamp)",
 		"index_granularity = 8192",
 		"ttl_only_drop_parts = 1",
-		"`TraceId` String",
-		"`SpanId` String",
-		"`ScopeName` String",
-		"`EventName` String",
 	} {
 		if !strings.Contains(ddl, fragment) {
 			t.Errorf("DDL is missing %q", fragment)
 		}
 	}
-}
 
-// Full-text indexes are still experimental, so the bloom filter variant is the
-// one that works on a stock server.
-func TestLogsDDLUsesNonExperimentalIndexes(t *testing.T) {
-	ddl := LogsDDL(testConfig())
-
-	for _, index := range []string{
-		"INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01)",
-		"INDEX idx_log_attr_value mapValues(LogAttributes) TYPE bloom_filter(0.01)",
-		"INDEX idx_lower_body lower(Body) TYPE tokenbf_v1(32768, 3, 0)",
+	// No OTel exporter baggage.
+	for _, absent := range []string{
+		"`TraceId`",
+		"`SpanId`",
+		"`ServiceName`",
+		"`ResourceAttributes`",
+		"`LogAttributes`",
+		"INDEX idx_",
+		"tokenbf_v1",
 	} {
-		if !strings.Contains(ddl, index) {
-			t.Errorf("DDL is missing %q", index)
+		if strings.Contains(ddl, absent) {
+			t.Errorf("DDL should not contain %q", absent)
 		}
-	}
-	if strings.Contains(ddl, "tokenizer") {
-		t.Error("DDL should not use the experimental text index type")
 	}
 }
 
@@ -126,13 +120,17 @@ func TestRequiredColumnAcceptance(t *testing.T) {
 	}
 
 	good := map[string][]string{
-		"Timestamp":          {"DateTime64(9)", "DateTime64(9, 'UTC')", "DateTime64(3)"},
-		"SeverityText":       {"String", "LowCardinality(String)"},
-		"SeverityNumber":     {"UInt8", "UInt16"},
-		"ServiceName":        {"String", "LowCardinality(String)"},
-		"Body":               {"String", "LowCardinality(String)"},
-		"ResourceAttributes": {"Map(LowCardinality(String), String)", "Map(String, String)"},
-		"LogAttributes":      {"Map(LowCardinality(String), String)"},
+		"Timestamp":      {"DateTime64(9)", "DateTime64(9, 'UTC')", "DateTime64(3)"},
+		"SeverityText":   {"String", "LowCardinality(String)"},
+		"SeverityNumber": {"UInt8", "UInt16"},
+		"Bucket":         {"String", "LowCardinality(String)"},
+		"Job":            {"String", "LowCardinality(String)"},
+		"Allocation":     {"String", "LowCardinality(String)"},
+		"Host":           {"String", "LowCardinality(String)"},
+		"Container":      {"String", "LowCardinality(String)"},
+		"SourceIP":       {"String", "LowCardinality(String)"},
+		"Stream":         {"String", "LowCardinality(String)"},
+		"Body":           {"String", "LowCardinality(String)"},
 	}
 	for name, types := range good {
 		for _, typ := range types {
@@ -143,10 +141,10 @@ func TestRequiredColumnAcceptance(t *testing.T) {
 	}
 
 	bad := map[string][]string{
-		"Timestamp":          {"DateTime", "String", "UInt64"},
-		"SeverityNumber":     {"String", "Int8"},
-		"Body":               {"UInt64", "Map(String, String)"},
-		"ResourceAttributes": {"String", "Array(String)"},
+		"Timestamp":      {"DateTime", "String", "UInt64"},
+		"SeverityNumber": {"String", "Int8"},
+		"Body":           {"UInt64", "Map(String, String)"},
+		"Job":            {"Array(String)"},
 	}
 	for name, types := range bad {
 		for _, typ := range types {
@@ -161,7 +159,8 @@ func TestRequiredColumnsCoverTheInsertList(t *testing.T) {
 	// These are exactly the columns chwriter appends, in order.
 	want := []string{
 		"Timestamp", "SeverityText", "SeverityNumber",
-		"ServiceName", "Body", "ResourceAttributes", "LogAttributes",
+		"Bucket", "Job", "Allocation", "Host", "Container",
+		"SourceIP", "Stream", "Body",
 	}
 	got := make(map[string]bool)
 	for _, c := range requiredColumns() {

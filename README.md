@@ -4,52 +4,40 @@ A node-level log agent. It runs in a container on every worker, reads every
 other container's logs through the Docker Engine API, and **inserts them
 directly into ClickHouse**.
 
-It replaces `coroot_node_agent`. Because it writes to ClickHouse itself, it also
-removes `otel_collector` from the log pipeline.
-
 ```
-before:  coroot_node_agent --OTLP--> otel_collector --exporter--> ClickHouse
-after:   kive_node_agent   ------------HTTPS INSERT-------------> ClickHouse
+Docker containers --API--> kive_node_agent --HTTPS INSERT--> ClickHouse (kive.logs)
 ```
 
-## What moved into the agent
+## What the agent does
 
-The collector was not just a pipe. Three of its jobs now live here.
+**Enrichment.** The agent reads `kive.bucket`, `kive.job`, and
+`kive.allocation` from Docker labels and writes them as native ClickHouse
+columns.
 
-**Enrichment.** The collector's `transform/enrich` processor recovered
-`kive.bucket` and `kive.job` by regex-matching the container id and then
-stripping `-server` / `-clickhouse` suffixes. The agent reads the Docker labels
-directly, so those values come from `kive.bucket`, `kive.job` and
-`kive.allocation` rather than being parsed back out of a name. The
-suffix-stripping special case is gone.
+**Schema.** With `--clickhouse-create-schema` (the default), the agent creates
+`kive.logs` — a typed MergeTree table sized for Observe's guided query, not the
+OTel exporter layout.
 
-**Schema.** The exporter ran with `create_schema: true`. The agent now runs
-`CREATE TABLE IF NOT EXISTS` itself, using the DDL that exporter generates, so
-a table created by the old collector is left exactly as it was.
-
-**Error counting.** The collector's `count` connector published
-`kive_log_errors_total{source_bucket,source_job}`. The agent emits that metric,
-with that name and those labels, on its own `/metrics`.
+**Error counting.** The agent emits `kive_log_errors_total{source_bucket,
+source_job}` on its `/metrics` endpoint.
 
 ## The contract with Observe
 
-Observe's guided query is fixed and must keep working with no change to
-`kive-go`:
+Observe's guided query selects and filters these columns:
 
 ```sql
 SELECT Timestamp,
-       ResourceAttributes['kive.job'] AS job,
-       LogAttributes['client.address'] AS source_ip,
+       Job AS job,
+       SourceIP AS source_ip,
        Body
-FROM otel.otel_logs
+FROM kive.logs
 WHERE lowerUTF8(SeverityText) = 'error'
-  AND ResourceAttributes['kive.allocation'] = {allocation:String}
+  AND Allocation = {allocation:String}
 ORDER BY Timestamp DESC
 ```
 
-So `Timestamp`, `Body`, `SeverityText`, `ResourceAttributes['kive.job']`,
-`ResourceAttributes['kive.allocation']` and `LogAttributes['client.address']`
-are a contract, not an implementation detail.
+So `Timestamp`, `Body`, `SeverityText`, `Job`, `Allocation`, and `SourceIP` are
+a contract, not an implementation detail.
 
 ## Delivery semantics
 
@@ -125,8 +113,8 @@ including the Go and process collectors so heap can be compared against
 `GOMEMLIMIT`. `/healthz` returns 200 once Docker, the schema check and
 ClickHouse are all good, and 503 otherwise.
 
-Agent series are prefixed `kive_node_agent_` so nothing collides with Coroot
-during a dual run, and carry **no per-container labels**.
+Agent series are prefixed `kive_node_agent_` and carry **no per-container
+labels**.
 
 Counters: `log_lines_read_total`, `log_lines_written_total`,
 `log_lines_dropped_total{reason}`, `log_lines_truncated_total`,
@@ -149,10 +137,7 @@ Gauges: `tails`, `containers_unsupported`, `catchup`, `write_queue_length`,
 
 Histogram: `write_duration_seconds`.
 
-Plus the unprefixed compatibility metric `kive_log_errors_total{source_bucket,
-source_job}`. Note that it now resets when the *agent* restarts rather than when
-the collector did, so any post-restart alert suppression should be re-pointed at
-the agent's `up`.
+Plus `kive_log_errors_total{source_bucket, source_job}`.
 
 ## Configuration
 
@@ -162,7 +147,7 @@ anything starts, so a bad value is an immediate non-zero exit.
 | Flag | Default | Notes |
 |---|---|---|
 | `--clickhouse-addr` | — | required, `host:port` of the HTTPS listener |
-| `--clickhouse-database` / `--clickhouse-table` | `otel` / `otel_logs` | |
+| `--clickhouse-database` / `--clickhouse-table` | `kive` / `logs` | |
 | `--clickhouse-user` | `default` | |
 | `--clickhouse-password-file` | `/secrets/clickhouse_password` | file only, never a flag value, so it stays out of `docker inspect` |
 | `--clickhouse-ca-file` | `/certs/ca-trust.crt` | |
@@ -173,7 +158,7 @@ anything starts, so a bad value is an immediate non-zero exit.
 | `--container-allowlist` | empty | regex against `/docker/<name>` |
 | `--max-tails`, `--write-queue-size`, `--log-per-second`, `--log-burst` | derived | scale with the cgroup limit |
 | `--max-line-bytes` / `--max-label-length` | `16384` / `512` | raising the line cap multiplies through every buffer; see below |
-| `--client-address` | detected worker IP | becomes `LogAttributes['client.address']` |
+| `--client-address` | detected worker IP | becomes `SourceIP` |
 | `--cursor-path` | `/data/cursors.json` | |
 | `--wal-dir` | `<cursor-dir>/wal` | on-disk overflow spool |
 | `--wal-max-mb` | `512` | `0` disables the WAL |
@@ -194,8 +179,8 @@ refusing to start.
 ## Log drivers
 
 Both `json-file` and `local` implement the daemon's `LogReader`, so both work.
-This is worth calling out: Coroot tails log *files* and therefore cannot read
-`local`, which is exactly what the observability jobs use for themselves.
+The agent tails through the Docker API rather than log files on disk, which is
+what makes the `local` driver usable.
 
 Drivers that cannot be read back — `none`, `syslog`, `fluentd`, `gelf` — are
 detected from the daemon's error, logged once, and remembered, so resync does
@@ -219,28 +204,3 @@ no DNS, build the image separately and the compose run will reuse it:
 docker build --network=host -t kive-node-agent:smoke .
 docker compose -f test/smoke/docker-compose.yml up --abort-on-container-exit --exit-code-from smoke
 ```
-
-## Cutover
-
-Retirement order matters. `otel_collector` must outlive Coroot, because Coroot
-has nowhere else to send logs and traces:
-
-1. Deploy this agent, writing to ClickHouse, and verify against Observe.
-2. Stop `coroot_node_agent`.
-3. Stop `otel_collector`.
-
-Companion work in other repos, without which cutover breaks:
-
-- **`kive-sh/observable`** — promote the ClickHouse sidecar to its own job, and
-  add a `kive_node_agent` job kit.
-- **`kive-go`** — `buildAutoClickHouseDSN` hardcodes the job `otel_collector`,
-  the port key `otel_collector_port_clickhouse_https`, and the secret
-  `secrets/job/otel_collector/clickhouse_password`. All three must move.
-
-Coroot's traces have no replacement here: `otel.otel_traces` loses its only
-producer at step 3. Confirm that is acceptable before taking it.
-
-## Not in this version
-
-eBPF, Coroot's `node_resources_*` / `container_resources_*` series, traces, and
-the kive job kit.

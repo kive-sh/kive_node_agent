@@ -6,7 +6,7 @@ set -eu
 apk add --no-cache curl docker-cli >/dev/null 2>&1
 
 CH="https://default:smoketest@clickhouse:8443/"
-TABLE="otel.otel_logs"
+TABLE="kive.logs"
 
 ch() {
   curl -sk --fail-with-body "$CH" --data-binary "$1"
@@ -92,9 +92,9 @@ observe=$(ch "
   SELECT count()
   FROM $TABLE
   WHERE lowerUTF8(SeverityText) = 'error'
-    AND ResourceAttributes['kive.job'] = 'spewer'
-    AND ResourceAttributes['kive.allocation'] = 'smoke-alloc'
-    AND LogAttributes['client.address'] != ''
+    AND Job = 'spewer'
+    AND Allocation = 'smoke-alloc'
+    AND SourceIP != ''
     AND positionCaseInsensitiveUTF8(Body, 'synthetic') > 0
 " | tr -d '\n')
 
@@ -105,7 +105,7 @@ fi
 echo "ok: Observe's guided query matched $observe rows"
 
 echo "--- checking stderr attribution"
-stderr_rows=$(ch "SELECT count() FROM $TABLE WHERE LogAttributes['log.iostream'] = 'stderr'" | tr -d '\n')
+stderr_rows=$(ch "SELECT count() FROM $TABLE WHERE Stream = 'stderr'" | tr -d '\n')
 if [ "$stderr_rows" -lt 1 ]; then
   echo "FAIL: no rows were attributed to stderr" >&2
   exit 1
@@ -121,7 +121,7 @@ for name in kive_log_errors_total kive_node_agent_log_lines_written_total kive_n
 done
 
 # The agent must never tail itself: that is an unbounded feedback loop.
-self_rows=$(ch "SELECT count() FROM $TABLE WHERE ResourceAttributes['container.name'] LIKE '%agent%'" | tr -d '\n')
+self_rows=$(ch "SELECT count() FROM $TABLE WHERE Container LIKE '%agent%'" | tr -d '\n')
 if [ "$self_rows" != "0" ]; then
   echo "FAIL: the agent ingested $self_rows of its own log lines" >&2
   exit 1

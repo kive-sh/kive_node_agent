@@ -1,16 +1,13 @@
 // Package metrics owns the agent's Prometheus registry.
 //
-// Two families live here and they are deliberately different:
+// Two families live here:
 //
-//   - kive_node_agent_* describes this agent's own pipeline. It is prefixed so
-//     nothing collides with coroot_node_agent while the two run side by side,
-//     and it carries no per-container labels, because a node agent that emits
-//     one series per container is how a Prometheus falls over.
+//   - kive_node_agent_* describes this agent's own pipeline. It carries no
+//     per-container labels, because a node agent that emits one series per
+//     container is how a Prometheus falls over.
 //
-//   - kive_log_errors_total is a compatibility metric. The otel_collector's
-//     count connector used to publish it with exactly this name and these
-//     labels; the alerts and the error-spike runbook are written against it, so
-//     removing the collector must not change it.
+//   - kive_log_errors_total counts error-severity log lines by bucket and job.
+//     Alerts and the error-spike runbook are written against it.
 package metrics
 
 import (
@@ -64,9 +61,7 @@ type Metrics struct {
 	WalRecordsReplayed prometheus.Counter
 	WalErrors          prometheus.Counter
 
-	// LogErrors is the collector-compatible counter. Labels are the original
-	// source_bucket / source_job pair, defaulting to "unknown" exactly as the
-	// count connector did.
+	// LogErrors counts error-severity lines by bucket and job.
 	LogErrors *prometheus.CounterVec
 }
 
@@ -186,8 +181,8 @@ func (m *Metrics) RegisterDroppedLogRecords(count func() float64) error {
 	}, count))
 }
 
-// ObserveLogError increments the collector-compatible error counter. Empty
-// labels become "unknown", matching the count connector's default_value.
+// ObserveLogError increments kive_log_errors_total. Empty labels become
+// "unknown".
 func (m *Metrics) ObserveLogError(bucket, job string) {
 	if bucket == "" {
 		bucket = "unknown"

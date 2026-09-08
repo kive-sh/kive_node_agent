@@ -1,9 +1,8 @@
-// Package severity classifies a raw log line into OpenTelemetry severity.
+// Package severity classifies a raw log line into a severity name and number.
 //
-// The rules mirror the transform/enrich rules the otel_collector used to apply,
-// so Observe's "errors" preset (lowerUTF8(SeverityText) = 'error') keeps
-// selecting the same lines now that the collector is out of the path: a level
-// name in brackets, as in "[ERROR]", or as a JSON field, as in `"level":"error"`.
+// Observe's "errors" preset compares lowerUTF8(SeverityText) against 'error',
+// so the classifier recognises a level name in brackets, as in "[ERROR]", or as
+// a JSON field, as in `"level":"error"`.
 //
 // It is hand-written rather than regexp-based because it runs on every line the
 // agent reads, and the regexp form cost tens of microseconds on a long line that

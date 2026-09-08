@@ -1,8 +1,5 @@
 // Command kive-node-agent tails every container on a worker and writes their
 // logs directly into ClickHouse.
-//
-// It replaces coroot_node_agent, and by writing to ClickHouse itself it also
-// removes otel_collector from the log pipeline.
 package main
 
 import (

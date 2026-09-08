@@ -132,7 +132,7 @@ func newHarnessWithWAL(t *testing.T, cfg Config, walMaxBytes int64) *harness {
 	if cfg.RetryMax == 0 {
 		cfg.RetryMax = 10 * time.Millisecond
 	}
-	cfg.Table = "`otel`.`otel_logs`"
+	cfg.Table = "`kive`.`logs`"
 	cfg.Enrich = enrich.Options{HostName: "worker-1", ClientAddress: "10.0.0.8", MaxValueLength: 512}
 
 	cursors, err := cursor.Open(cursor.Options{Path: filepath.Join(t.TempDir(), "cursors.json")})
@@ -217,8 +217,8 @@ func TestWriteMapsRowOntoSchemaColumns(t *testing.T) {
 		t.Fatalf("delivered %d rows, want 1", len(rows))
 	}
 	row := rows[0]
-	if len(row) != 7 {
-		t.Fatalf("appended %d values, want 7 to match the INSERT column list", len(row))
+	if len(row) != 11 {
+		t.Fatalf("appended %d values, want 11 to match the INSERT column list", len(row))
 	}
 
 	if got := row[0].(time.Time); !got.Equal(ts) {
@@ -230,24 +230,29 @@ func TestWriteMapsRowOntoSchemaColumns(t *testing.T) {
 	if row[2] != uint8(17) {
 		t.Errorf("SeverityNumber = %v, want 17", row[2])
 	}
-	// ServiceName is the ORDER BY key and reproduces coroot's container.id.
-	if row[3] != "/docker/bkt7-postgres" {
-		t.Errorf("ServiceName = %v, want /docker/bkt7-postgres", row[3])
+	if row[3] != "bkt7" {
+		t.Errorf("Bucket = %v, want bkt7", row[3])
 	}
-	if row[4] != "[ERROR] boom" {
-		t.Errorf("Body = %v", row[4])
+	if row[4] != "postgres" {
+		t.Errorf("Job = %v, want postgres", row[4])
 	}
-
-	resource := row[5].(map[string]string)
-	if resource[enrich.LabelJob] != "postgres" || resource[enrich.LabelAllocation] != "alloc-9" {
-		t.Errorf("ResourceAttributes missing Observe's filter keys: %v", resource)
+	if row[5] != "alloc-9" {
+		t.Errorf("Allocation = %v, want alloc-9", row[5])
 	}
-	logAttrs := row[6].(map[string]string)
-	if logAttrs[enrich.AttrClientAddress] != "10.0.0.8" {
-		t.Errorf("LogAttributes['client.address'] = %v, want 10.0.0.8", logAttrs[enrich.AttrClientAddress])
+	if row[6] != "worker-1" {
+		t.Errorf("Host = %v, want worker-1", row[6])
 	}
-	if logAttrs[enrich.AttrIOStream] != dockerlogs.StreamStdout {
-		t.Errorf("log.iostream = %v", logAttrs[enrich.AttrIOStream])
+	if row[7] != "bkt7-postgres" {
+		t.Errorf("Container = %v, want bkt7-postgres", row[7])
+	}
+	if row[8] != "10.0.0.8" {
+		t.Errorf("SourceIP = %v, want 10.0.0.8", row[8])
+	}
+	if row[9] != dockerlogs.StreamStdout {
+		t.Errorf("Stream = %v", row[9])
+	}
+	if row[10] != "[ERROR] boom" {
+		t.Errorf("Body = %v", row[10])
 	}
 }
 
@@ -606,7 +611,7 @@ func TestCloseDrainsRemainingRows(t *testing.T) {
 	}
 }
 
-func TestResourceAttributesAreCachedPerContainer(t *testing.T) {
+func TestContainerFieldsAreCachedPerContainer(t *testing.T) {
 	h := newHarness(t, Config{BatchSize: 2, BatchTimeout: 20 * time.Millisecond})
 	stop := h.start(t)
 
@@ -620,12 +625,11 @@ func TestResourceAttributesAreCachedPerContainer(t *testing.T) {
 	stop()
 
 	rows := h.conn.delivered()
-	first := rows[0][5].(map[string]string)
-	second := rows[1][5].(map[string]string)
-	// Rebuilding this map per line would allocate on the hottest path in the
-	// agent, for a value that cannot change during a container's lifetime.
-	if &first != &second && len(first) != len(second) {
-		t.Fatal("resource attributes differ between rows of the same container")
+	if rows[0][4] != "postgres" || rows[1][4] != "postgres" {
+		t.Fatalf("Job = (%v, %v), want postgres on both rows", rows[0][4], rows[1][4])
+	}
+	if rows[0][7] != "svc" || rows[1][7] != "svc" {
+		t.Fatalf("Container = (%v, %v), want svc on both rows", rows[0][7], rows[1][7])
 	}
 }
 
@@ -706,7 +710,7 @@ func TestRestartReplaysSpilledWAL(t *testing.T) {
 		BatchTimeout: 10 * time.Millisecond,
 		RetryMin:     time.Millisecond,
 		RetryMax:     10 * time.Millisecond,
-		Table:        "`otel`.`otel_logs`",
+		Table:        "`kive`.`logs`",
 		Enrich:       enrich.Options{HostName: "worker-1", ClientAddress: "10.0.0.8", MaxValueLength: 512},
 	}
 
@@ -770,9 +774,8 @@ func TestReplayUsesStoredLabelsForGoneContainer(t *testing.T) {
 	if got := testutil.ToFloat64(h.m.LogErrors.WithLabelValues("bkt7", "postgres")); got != 1 {
 		t.Fatalf("kive_log_errors_total = %v, want 1 from replayed WAL row", got)
 	}
-	attrs := h.conn.delivered()[0][5].(map[string]string)
-	if attrs[enrich.LabelJob] != "postgres" {
-		t.Fatalf("ResourceAttributes = %+v", attrs)
+	if h.conn.delivered()[0][4] != "postgres" {
+		t.Fatalf("Job = %v, want postgres from replayed WAL row", h.conn.delivered()[0][4])
 	}
 }
 

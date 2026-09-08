@@ -1,8 +1,7 @@
 // Package config parses the agent's flags and environment.
 //
-// Flags are primary and mirror coroot_node_agent's names where an equivalent
-// exists, so the kive job template stays close to the one it replaces. Every
-// flag has an environment fallback for compose-only deployments.
+// Flags are primary; every flag has an environment fallback for compose-only
+// deployments.
 package config
 
 import (
@@ -84,8 +83,8 @@ func Parse(args []string) (*Config, error) {
 
 	var (
 		addr         = fs.String("clickhouse-addr", "", "ClickHouse HTTPS listener as host:port (required)")
-		database     = fs.String("clickhouse-database", "otel", "ClickHouse database")
-		table        = fs.String("clickhouse-table", "otel_logs", "ClickHouse logs table")
+		database     = fs.String("clickhouse-database", "kive", "ClickHouse database")
+		table        = fs.String("clickhouse-table", "logs", "ClickHouse logs table")
 		user         = fs.String("clickhouse-user", "default", "ClickHouse user")
 		passwordFile = fs.String("clickhouse-password-file", "/secrets/clickhouse_password", "File holding the ClickHouse password")
 		caFile       = fs.String("clickhouse-ca-file", "/certs/ca-trust.crt", "CA bundle used to verify the ClickHouse certificate")
@@ -108,7 +107,7 @@ func Parse(args []string) (*Config, error) {
 		perSecond   = fs.Int("log-per-second", defPerSecond, "Per-container live line rate limit")
 		burst       = fs.Int("log-burst", defBurst, "Per-container live line burst")
 
-		clientAddr = fs.String("client-address", "", "Value for LogAttributes['client.address']; defaults to the detected worker IP")
+		clientAddr = fs.String("client-address", "", "Value for SourceIP; defaults to the detected worker IP")
 
 		cursorPath  = fs.String("cursor-path", "/data/cursors.json", "Cursor file path")
 		cursorFlush = fs.Duration("cursor-flush-interval", time.Second, "Maximum cursor persistence interval")

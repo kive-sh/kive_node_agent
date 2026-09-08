@@ -18,7 +18,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
       -o /out/kive-node-agent ./cmd/kive-node-agent
 
 # distroless/static is the development runtime. When this becomes a kive job it
-# moves to the UBI golden base, matching coroot_node_agent's Containerfile.
+# moves to the UBI golden base.
 #
 # The image ships as nonroot, but the compose file runs it as root: reading
 # /var/run/docker.sock requires the socket's group, and that GID differs between

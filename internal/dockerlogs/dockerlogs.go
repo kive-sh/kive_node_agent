@@ -24,12 +24,11 @@ type Container struct {
 	Started time.Time
 }
 
-// ResourceID is the identifier written to ServiceName and
-// ResourceAttributes["container.id"].
+// ResourceID is the identifier matched by --container-allowlist.
 //
-// The `/docker/` prefix is not cosmetic. It reproduces the value coroot emitted
-// and that the collector matched with `^/docker/<bucket_id>-`, so anything
-// keyed off container.id keeps working after the collector is gone.
+// kive job templates use patterns like `^/docker/<bucket_id>-`, so the
+// `/docker/` prefix is kept for allowlist matching even though the ClickHouse
+// Container column stores the bare name.
 func (c Container) ResourceID() string { return "/docker/" + c.Name }
 
 // Line is one log line handed to the sink.

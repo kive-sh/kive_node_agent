@@ -1,10 +1,8 @@
-// Package chschema owns the ClickHouse connection and the logs table.
+// Package chschema owns the ClickHouse connection and the kive logs table.
 //
-// The otel_collector used to create this table through the OTel ClickHouse
-// exporter's create_schema option. With the collector out of the path the agent
-// takes over, using the same DDL the exporter generates so that an existing
-// table is left untouched and a fresh one is byte-compatible with what Observe
-// queries.
+// The agent creates and verifies a native `kive.logs` schema with typed
+// columns for the fields Observe queries, rather than the OTel exporter's
+// Map-based layout.
 package chschema
 
 import (
@@ -154,12 +152,8 @@ func Ensure(ctx context.Context, conn driver.Conn, cfg Config) error {
 
 // LogsDDL renders the logs table definition.
 //
-// This mirrors the OTel ClickHouse exporter's generated schema. The bloom
-// filter index variant is used rather than the newer text(tokenizer=...) form,
-// because full-text indexes are still experimental. The exporter's
-// __otel_materialized_k8s.* columns are omitted since there is no Kubernetes
-// here; they are MATERIALIZED, so a table that already has them still accepts
-// these inserts unchanged.
+// The ORDER BY keys match Observe's guided query: a time window plus filters
+// on Allocation and Job. LowCardinality keeps the sort key compact.
 func LogsDDL(cfg Config) string {
 	var ttl string
 	if cfg.TTL > 0 {
@@ -168,29 +162,19 @@ func LogsDDL(cfg Config) string {
 
 	return fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 	`+"`Timestamp`"+` DateTime64(9) CODEC(Delta(8), ZSTD(1)),
-	`+"`TraceId`"+` String CODEC(ZSTD(1)),
-	`+"`SpanId`"+` String CODEC(ZSTD(1)),
-	`+"`TraceFlags`"+` UInt8,
 	`+"`SeverityText`"+` LowCardinality(String) CODEC(ZSTD(1)),
 	`+"`SeverityNumber`"+` UInt8,
-	`+"`ServiceName`"+` LowCardinality(String) CODEC(ZSTD(1)),
-	`+"`Body`"+` String CODEC(ZSTD(1)),
-	`+"`ResourceSchemaUrl`"+` LowCardinality(String) CODEC(ZSTD(1)),
-	`+"`ResourceAttributes`"+` Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-	`+"`ScopeSchemaUrl`"+` LowCardinality(String) CODEC(ZSTD(1)),
-	`+"`ScopeName`"+` String CODEC(ZSTD(1)),
-	`+"`ScopeVersion`"+` LowCardinality(String) CODEC(ZSTD(1)),
-	`+"`ScopeAttributes`"+` Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-	`+"`LogAttributes`"+` Map(LowCardinality(String), String) CODEC(ZSTD(1)),
-	`+"`EventName`"+` String CODEC(ZSTD(1)),
-	INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-	INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-	INDEX idx_log_attr_key mapKeys(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-	INDEX idx_log_attr_value mapValues(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 1,
-	INDEX idx_lower_body lower(Body) TYPE tokenbf_v1(32768, 3, 0) GRANULARITY 8
+	`+"`Bucket`"+` LowCardinality(String) CODEC(ZSTD(1)),
+	`+"`Job`"+` LowCardinality(String) CODEC(ZSTD(1)),
+	`+"`Allocation`"+` LowCardinality(String) CODEC(ZSTD(1)),
+	`+"`Host`"+` LowCardinality(String) CODEC(ZSTD(1)),
+	`+"`Container`"+` LowCardinality(String) CODEC(ZSTD(1)),
+	`+"`SourceIP`"+` LowCardinality(String) CODEC(ZSTD(1)),
+	`+"`Stream`"+` LowCardinality(String) CODEC(ZSTD(1)),
+	`+"`Body`"+` String CODEC(ZSTD(1))
 ) ENGINE = MergeTree
 PARTITION BY toDate(Timestamp)
-ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)%s
+ORDER BY (Allocation, Job, Timestamp)%s
 SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1`, cfg.QualifiedTable(), ttl)
 }
 
@@ -205,17 +189,18 @@ func requiredColumns() []requiredColumn {
 	isDateTime64 := func(t string) bool { return strings.HasPrefix(t, "DateTime64") }
 	isString := func(t string) bool { return t == "String" || t == "LowCardinality(String)" }
 	isUint := func(t string) bool { return strings.HasPrefix(t, "UInt") }
-	isStringMap := func(t string) bool {
-		return strings.HasPrefix(t, "Map(") && strings.Contains(t, "String")
-	}
 	return []requiredColumn{
 		{"Timestamp", isDateTime64, "DateTime64"},
 		{"SeverityText", isString, "String or LowCardinality(String)"},
 		{"SeverityNumber", isUint, "UInt8"},
-		{"ServiceName", isString, "String or LowCardinality(String)"},
+		{"Bucket", isString, "String or LowCardinality(String)"},
+		{"Job", isString, "String or LowCardinality(String)"},
+		{"Allocation", isString, "String or LowCardinality(String)"},
+		{"Host", isString, "String or LowCardinality(String)"},
+		{"Container", isString, "String or LowCardinality(String)"},
+		{"SourceIP", isString, "String or LowCardinality(String)"},
+		{"Stream", isString, "String or LowCardinality(String)"},
 		{"Body", isString, "String"},
-		{"ResourceAttributes", isStringMap, "Map(String, String)"},
-		{"LogAttributes", isStringMap, "Map(String, String)"},
 	}
 }
 

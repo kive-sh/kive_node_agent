@@ -81,7 +81,7 @@ func (c *fakeClickHouse) bodies() map[string]int {
 	defer c.mu.Unlock()
 	out := make(map[string]int, len(c.rows))
 	for _, row := range c.rows {
-		out[row[4].(string)]++
+		out[row[10].(string)]++
 	}
 	return out
 }
@@ -140,7 +140,7 @@ func startPipeline(t *testing.T, d *dockertest.Daemon, ch *fakeClickHouse, opts 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	writer := chwriter.New(ch, chwriter.Config{
-		Table:        "`otel`.`otel_logs`",
+		Table:        "`kive`.`logs`",
 		QueueSize:    opts.queueSize,
 		BatchSize:    opts.batchSize,
 		BatchTimeout: 10 * time.Millisecond,
@@ -259,22 +259,20 @@ func TestLineReachesClickHouseWithTheObserveContract(t *testing.T) {
 	if got := row[1].(string); got != "ERROR" {
 		t.Errorf("SeverityText = %q; Observe's errors preset compares lowerUTF8 against 'error'", got)
 	}
-	if got := row[3].(string); got != "/docker/bkt7-postgres" {
-		t.Errorf("ServiceName = %q, want /docker/bkt7-postgres", got)
+	if got := row[4].(string); got != "postgres" {
+		t.Errorf("Job = %q, want postgres", got)
 	}
-	resource := row[5].(map[string]string)
-	if resource["kive.job"] != "postgres" || resource["kive.allocation"] != "alloc-9" {
-		t.Errorf("ResourceAttributes = %v, missing Observe's filter keys", resource)
+	if got := row[5].(string); got != "alloc-9" {
+		t.Errorf("Allocation = %q, want alloc-9", got)
 	}
-	logAttrs := row[6].(map[string]string)
-	if logAttrs["client.address"] != "10.0.0.8" {
-		t.Errorf("client.address = %q, want the worker IP", logAttrs["client.address"])
+	if got := row[8].(string); got != "10.0.0.8" {
+		t.Errorf("SourceIP = %q, want the worker IP", got)
 	}
-	if logAttrs["log.iostream"] != "stderr" {
-		t.Errorf("log.iostream = %q, want stderr", logAttrs["log.iostream"])
+	if got := row[9].(string); got != "stderr" {
+		t.Errorf("Stream = %q, want stderr", got)
 	}
 
-	// The collector-compatible counter must move for an error record.
+	// kive_log_errors_total must move for an error record.
 	if got := testutil.ToFloat64(p.m.LogErrors.WithLabelValues("bkt7", "postgres")); got != 1 {
 		t.Errorf("kive_log_errors_total = %v, want 1", got)
 	}

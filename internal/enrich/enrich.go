@@ -1,14 +1,8 @@
-// Package enrich turns container metadata into ClickHouse row attributes.
+// Package enrich turns container metadata into ClickHouse row fields.
 //
-// This is the work the otel_collector's transform/enrich processor used to do.
-// The collector had to recover kive.bucket and kive.job by regex-matching the
-// container id back into its parts, and then strip "-server" / "-clickhouse"
-// suffixes to undo sidecar naming. The agent reads the Docker labels directly,
-// so the derivation and its suffix special-cases are gone.
-//
-// The attribute names here are a contract with Observe, whose guided query
-// selects ResourceAttributes['kive.job'] and LogAttributes['client.address']
-// and filters on ResourceAttributes['kive.allocation'].
+// The agent reads Docker labels directly for kive.bucket, kive.job, and
+// kive.allocation. Observe's guided query filters on Job and Allocation and
+// selects SourceIP from the worker address stamped on every row.
 package enrich
 
 import (
@@ -18,14 +12,8 @@ import (
 	"github.com/kive-sh/kive_node_agent/internal/dockerlogs"
 )
 
-// Well-known attribute keys.
+// Well-known Docker label keys.
 const (
-	AttrContainerID   = "container.id"
-	AttrContainerName = "container.name"
-	AttrHostName      = "host.name"
-	AttrIOStream      = "log.iostream"
-	AttrClientAddress = "client.address"
-
 	LabelBucket     = "kive.bucket"
 	LabelJob        = "kive.job"
 	LabelAllocation = "kive.allocation"
@@ -33,59 +21,56 @@ const (
 
 // Options carries the per-agent values stamped onto every row.
 type Options struct {
-	HostName string
-	// ClientAddress becomes LogAttributes["client.address"], which Observe
-	// displays as source_ip. The collector filled this from the OTLP peer
-	// address, which was only ever the agent's own host; the agent sets it
-	// directly.
+	HostName      string
 	ClientAddress string
-	// MaxValueLength bounds attribute values. Docker labels are attacker- and
-	// accident-controlled (a compose config hash, an entire command line), so
-	// they cannot be trusted to be short.
+	// MaxValueLength bounds field values. Docker labels are attacker- and
+	// accident-controlled, so they cannot be trusted to be short.
 	MaxValueLength int
 }
 
-// Resource builds the ResourceAttributes map for a container.
-func Resource(c dockerlogs.Container, o Options) map[string]string {
-	attrs := make(map[string]string, len(c.Labels)+3)
+// Fields holds the native ClickHouse columns derived from a container.
+type Fields struct {
+	Bucket     string
+	Job        string
+	Allocation string
+	Host       string
+	Container  string
+	SourceIP   string
+}
 
-	attrs[AttrContainerID] = o.clip(c.ResourceID())
-	attrs[AttrContainerName] = o.clip(c.Name)
-	if o.HostName != "" {
-		attrs[AttrHostName] = o.clip(o.HostName)
+// FieldsFor builds the typed columns written for a container.
+func FieldsFor(c dockerlogs.Container, o Options) Fields {
+	return Fields{
+		Bucket:     o.clip(c.Labels[LabelBucket]),
+		Job:        o.clip(c.Labels[LabelJob]),
+		Allocation: o.clip(c.Labels[LabelAllocation]),
+		Host:       o.clip(o.HostName),
+		Container:  o.clip(c.Name),
+		SourceIP:   o.clip(o.ClientAddress),
 	}
+}
 
-	// Labels are copied verbatim so kive.bucket / kive.job / kive.allocation
-	// arrive exactly as Observe expects, and any other label a job sets comes
-	// along for free.
-	for k, v := range c.Labels {
-		if k == "" || v == "" {
-			continue
+// WALLabels returns only the kive labels stored in the on-disk spool.
+func WALLabels(c dockerlogs.Container) map[string]string {
+	labels := make(map[string]string, 3)
+	for _, pair := range []struct{ k, v string }{
+		{LabelBucket, c.Labels[LabelBucket]},
+		{LabelJob, c.Labels[LabelJob]},
+		{LabelAllocation, c.Labels[LabelAllocation]},
+	} {
+		if pair.v != "" {
+			labels[pair.k] = pair.v
 		}
-		attrs[k] = o.clip(v)
 	}
-	return attrs
+	return labels
 }
 
-// LogAttrs builds the per-record LogAttributes map.
-func LogAttrs(stream string, o Options) map[string]string {
-	attrs := make(map[string]string, 2)
-	if stream != "" {
-		attrs[AttrIOStream] = stream
-	}
-	if o.ClientAddress != "" {
-		attrs[AttrClientAddress] = o.clip(o.ClientAddress)
-	}
-	return attrs
-}
-
-// Identity extracts the bucket and job labels used for the collector-compatible
-// kive_log_errors_total counter.
+// Identity extracts the bucket and job labels used for kive_log_errors_total.
 func Identity(c dockerlogs.Container) (bucket, job string) {
 	return c.Labels[LabelBucket], c.Labels[LabelJob]
 }
 
-// clip bounds an attribute value.
+// clip bounds a field value.
 //
 // Truncation copies rather than reslicing: a substring shares the original
 // string's bytes, so clipping a megabyte-long label to 512 bytes would still

@@ -37,7 +37,7 @@ import (
 	"github.com/kive-sh/kive_node_agent/internal/metrics"
 )
 
-const testDatabase = "otel_agent_it"
+const testDatabase = "kive_agent_it"
 
 func connect(t *testing.T) driver.Conn {
 	t.Helper()
@@ -160,10 +160,14 @@ func TestIncompatibleTableFailsClosed(t *testing.T) {
 		Timestamp DateTime64(9),
 		SeverityText String,
 		SeverityNumber UInt8,
-		ServiceName String,
-		Body UInt64,
-		ResourceAttributes Map(String, String),
-		LogAttributes Map(String, String)
+		Bucket String,
+		Job String,
+		Allocation String,
+		Host String,
+		Container String,
+		SourceIP String,
+		Stream String,
+		Body UInt64
 	) ENGINE = MergeTree ORDER BY Timestamp`, cfg.QualifiedTable())
 	if err := conn.Exec(context.Background(), ddl); err != nil {
 		t.Fatal(err)
@@ -259,14 +263,14 @@ func TestObserveGuidedQueryReturnsAgentRows(t *testing.T) {
 	// Verbatim from kive-go's Observe guided query, with the errors preset, the
 	// job and allocation filters, and a body search all active.
 	query := fmt.Sprintf(`SELECT Timestamp,
-       ResourceAttributes['kive.job'] AS job,
-       LogAttributes['client.address'] AS source_ip,
+       Job AS job,
+       SourceIP AS source_ip,
        Body
 FROM %s
 WHERE 1
   AND lowerUTF8(SeverityText) = 'error'
-  AND ResourceAttributes['kive.job'] = {job:String}
-  AND ResourceAttributes['kive.allocation'] = {allocation:String}
+  AND Job = {job:String}
+  AND Allocation = {allocation:String}
   AND positionCaseInsensitiveUTF8(Body, {search:String}) > 0
   AND Timestamp >= {from_ts:String} AND Timestamp < {to_ts:String}
 ORDER BY Timestamp DESC
@@ -308,8 +312,7 @@ LIMIT 200`, cfg.QualifiedTable())
 	if got[0].job != "postgres" {
 		t.Errorf("job = %q, want postgres", got[0].job)
 	}
-	// source_ip used to come from the OTLP connection peer; the agent now sets
-	// it directly, and it must still arrive at the same column.
+	// source_ip is stamped directly by the agent and must arrive in SourceIP.
 	if got[0].sourceIP != "10.0.0.8" {
 		t.Errorf("source_ip = %q, want 10.0.0.8", got[0].sourceIP)
 	}

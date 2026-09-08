@@ -51,26 +51,27 @@ var ErrClosed = errors.New("chwriter: writer is closed")
 // and a map also keeps Row small, which matters because the queue holds
 // thousands of them.
 type container struct {
-	id      string
-	name    string
-	service string
-	bucket  string
-	job     string
-	attrs   map[string]string
+	id         string
+	name       string
+	bucket     string
+	job        string
+	allocation string
+	host       string
+	sourceIP   string
 
-	// walLabels is attrs with the agent-derived keys removed, which is what the
-	// spool stores. Built on first use, because only a ClickHouse outage needs
-	// it, and only ever touched by the Run goroutine.
+	// walLabels holds only the kive labels replay needs. Built on first use,
+	// because only a ClickHouse outage needs it, and only ever touched by the
+	// Run goroutine.
 	walLabels map[string]string
 }
 
-// Row is one otel_logs record.
+// Row is one kive.logs record.
 type Row struct {
 	Timestamp      time.Time
 	Body           string
 	SeverityText   string
-	LogAttributes  map[string]string
 	SeverityNumber uint8
+	Stream         string
 
 	// Bookkeeping that never reaches ClickHouse.
 	src  *container
@@ -79,7 +80,7 @@ type Row struct {
 
 // Config configures the writer.
 type Config struct {
-	// Table is the backtick-quoted target, e.g. `otel`.`otel_logs`.
+	// Table is the backtick-quoted target, e.g. `kive`.`logs`.
 	Table        string
 	QueueSize    int
 	BatchSize    int
@@ -131,9 +132,6 @@ type Writer struct {
 	mu    sync.RWMutex
 	cache map[string]*container
 
-	stdoutAttrs map[string]string
-	stderrAttrs map[string]string
-
 	// Everything below belongs to the Run goroutine alone.
 	batch  []Row
 	carry  []Row
@@ -163,16 +161,14 @@ func New(conn Conn, cfg Config, cur *cursor.Store, spool *wal.Log, m *metrics.Me
 		m:    m,
 		log:  log,
 		statement: "INSERT INTO " + cfg.Table +
-			" (Timestamp, SeverityText, SeverityNumber, ServiceName, Body, ResourceAttributes, LogAttributes)",
-		rows:        make(chan Row, cfg.QueueSize),
-		closing:     make(chan struct{}),
-		done:        make(chan struct{}),
-		cache:       make(map[string]*container),
-		stdoutAttrs: enrich.LogAttrs(dockerlogs.StreamStdout, cfg.Enrich),
-		stderrAttrs: enrich.LogAttrs(dockerlogs.StreamStderr, cfg.Enrich),
-		batch:       make([]Row, 0, cfg.BatchSize),
-		values:      make([]any, 7),
-		marks:       make(map[string]mark),
+			" (Timestamp, SeverityText, SeverityNumber, Bucket, Job, Allocation, Host, Container, SourceIP, Stream, Body)",
+		rows:    make(chan Row, cfg.QueueSize),
+		closing: make(chan struct{}),
+		done:    make(chan struct{}),
+		cache:   make(map[string]*container),
+		batch:   make([]Row, 0, cfg.BatchSize),
+		values:  make([]any, 11),
+		marks:   make(map[string]mark),
 	}
 	w.lastSuccess.Store(time.Now().UnixNano())
 	m.QueueCapacity.Set(float64(cfg.QueueSize))
@@ -189,17 +185,12 @@ func (w *Writer) Write(ctx context.Context, line dockerlogs.Line) error {
 func (w *Writer) rowFromLine(line dockerlogs.Line) Row {
 	text, number := severity.Classify(line.Body)
 
-	logAttrs := w.stdoutAttrs
-	if line.Stream == dockerlogs.StreamStderr {
-		logAttrs = w.stderrAttrs
-	}
-
 	return Row{
 		Timestamp:      line.Timestamp,
 		Body:           line.Body,
 		SeverityText:   text,
-		LogAttributes:  logAttrs,
 		SeverityNumber: number,
+		Stream:         line.Stream,
 		src:            w.containerFor(line.Container),
 		hash:           line.Hash,
 	}
@@ -221,14 +212,16 @@ func (w *Writer) containerFor(c dockerlogs.Container) *container {
 		return info
 	}
 
-	bucket, job := enrich.Identity(c)
+	fields := enrich.FieldsFor(c, w.cfg.Enrich)
 	info = &container{
-		id:      c.ID,
-		name:    c.Name,
-		service: c.ResourceID(),
-		bucket:  bucket,
-		job:     job,
-		attrs:   enrich.Resource(c, w.cfg.Enrich),
+		id:         c.ID,
+		name:       c.Name,
+		bucket:     fields.Bucket,
+		job:        fields.Job,
+		allocation: fields.Allocation,
+		host:       fields.Host,
+		sourceIP:   fields.SourceIP,
+		walLabels:  enrich.WALLabels(c),
 	}
 
 	w.mu.Lock()
@@ -545,36 +538,21 @@ func (w *Writer) rowsToBlock(rows []Row) wal.Block {
 }
 
 func (w *Writer) rowToLine(row *Row) dockerlogs.Line {
+	labels := row.src.walLabels
+	if labels == nil {
+		labels = map[string]string{}
+	}
 	return dockerlogs.Line{
 		Container: dockerlogs.Container{
 			ID:     row.src.id,
 			Name:   row.src.name,
-			Labels: w.walLabels(row.src),
+			Labels: labels,
 		},
 		Timestamp: row.Timestamp,
-		Stream:    row.LogAttributes[enrich.AttrIOStream],
+		Stream:    row.Stream,
 		Body:      row.Body,
 		Hash:      row.hash,
 	}
-}
-
-// walLabels recovers the container's own labels from its attribute map, dropping
-// the keys the agent derives and will derive again on replay.
-func (w *Writer) walLabels(src *container) map[string]string {
-	if src.walLabels != nil {
-		return src.walLabels
-	}
-	labels := make(map[string]string, len(src.attrs))
-	for k, v := range src.attrs {
-		switch k {
-		case enrich.AttrContainerID, enrich.AttrContainerName, enrich.AttrHostName:
-			continue
-		default:
-			labels[k] = v
-		}
-	}
-	src.walLabels = labels
-	return labels
 }
 
 // appendRowsToWAL spools a batch. A nil WAL or a full one returns an error so
@@ -686,17 +664,21 @@ func (w *Writer) insert(ctx context.Context, batch []Row) error {
 	// One reused argument slice for the whole batch, because the driver's
 	// variadic Append would otherwise allocate a fresh one per row. Safe
 	// because Append copies each value into its column and keeps no reference
-	// to the slice; the maps it does hold onto until Send are never mutated.
+	// to the slice.
 	v := w.values
 	for i := range batch {
 		row := &batch[i]
 		v[0] = row.Timestamp
 		v[1] = row.SeverityText
 		v[2] = row.SeverityNumber
-		v[3] = row.src.service
-		v[4] = row.Body
-		v[5] = row.src.attrs
-		v[6] = row.LogAttributes
+		v[3] = row.src.bucket
+		v[4] = row.src.job
+		v[5] = row.src.allocation
+		v[6] = row.src.host
+		v[7] = row.src.name
+		v[8] = row.src.sourceIP
+		v[9] = row.Stream
+		v[10] = row.Body
 		if err := b.Append(v...); err != nil {
 			return err
 		}
@@ -753,9 +735,8 @@ func (w *Writer) commit(batch []Row) {
 	w.m.Cursors.Set(float64(w.cur.Len()))
 }
 
-// countLogErrors maintains the collector-compatible kive_log_errors_total.
-// Counting after the insert rather than on read keeps retried batches from
-// inflating the number.
+// countLogErrors maintains kive_log_errors_total. Counting after the insert
+// rather than on read keeps retried batches from inflating the number.
 func (w *Writer) countLogErrors(batch []Row) {
 	for i := range batch {
 		if batch[i].SeverityNumber >= severity.NumberError {

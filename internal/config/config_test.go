@@ -37,8 +37,8 @@ func TestParseDefaults(t *testing.T) {
 		t.Fatalf("Parse: %v", err)
 	}
 
-	if cfg.Database != "otel" || cfg.Table != "otel_logs" {
-		t.Errorf("target = %s.%s, want otel.otel_logs", cfg.Database, cfg.Table)
+	if cfg.Database != "kive" || cfg.Table != "logs" {
+		t.Errorf("target = %s.%s, want kive.logs", cfg.Database, cfg.Table)
 	}
 	if cfg.BatchSize != 2000 || cfg.BatchTimeout != 2*time.Second {
 		t.Errorf("batching = %d/%v, want 2000/2s", cfg.BatchSize, cfg.BatchTimeout)
@@ -102,7 +102,7 @@ func TestIdentifiersAreValidated(t *testing.T) {
 		}
 	}
 
-	for _, good := range []string{"otel", "otel_logs", "_private", "a1"} {
+	for _, good := range []string{"kive", "logs", "_private", "a1"} {
 		if _, err := Parse(baseArgs(t, "--clickhouse-database="+good)); err != nil {
 			t.Errorf("database %q should be accepted: %v", good, err)
 		}
