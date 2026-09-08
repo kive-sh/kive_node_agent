@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package config parses the agent's flags and environment.
 //
 // Flags are primary; every flag has an environment fallback for compose-only

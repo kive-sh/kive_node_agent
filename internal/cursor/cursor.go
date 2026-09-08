@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package cursor tracks how far each container's log has been durably written.
 //
 // The agent never buffers log bodies on disk; Docker's own log file is the

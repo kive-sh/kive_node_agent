@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 Kiruba Sankar Swaminathan
+# SPDX-License-Identifier: Apache-2.0
+
 # Emits a monotonically increasing counter, resuming from /state across
 # restarts. A gap in the sequence downstream is unambiguous evidence of lost
 # logs; without the persisted counter a restart would simply start over and hide

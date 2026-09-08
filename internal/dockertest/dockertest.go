@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package dockertest provides an in-process Docker Engine API for tests.
 //
 // It reproduces the parts of the daemon's behaviour the agent depends on, in

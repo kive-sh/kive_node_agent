@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package chwriter batches log lines into ClickHouse.
 //
 // Two invariants drive the design:

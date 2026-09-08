@@ -1,3 +1,5 @@
+SPDX-License-Identifier: Apache-2.0
+
 # kive_node_agent
 
 A node-level log agent. It runs in a container on every worker, reads every

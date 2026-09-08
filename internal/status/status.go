@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package status serves the agent's HTTP surface: Prometheus metrics and a
 // readiness probe.
 package status

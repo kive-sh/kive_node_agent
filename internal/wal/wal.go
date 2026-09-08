@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package wal is a bounded, LZ4-compressed on-disk spool for log lines.
 //
 // It absorbs lines while ClickHouse is unreachable so Docker tails can keep

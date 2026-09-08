@@ -1,3 +1,6 @@
+# Copyright 2026 Kiruba Sankar Swaminathan
+# SPDX-License-Identifier: Apache-2.0
+
 # End-to-end smoke test: a real ClickHouse, a log-spewing container, and the
 # agent between them.
 #

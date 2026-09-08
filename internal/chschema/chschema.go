@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package chschema owns the ClickHouse connection and the kive logs table.
 //
 // The agent creates and verifies a native `kive.logs` schema with typed

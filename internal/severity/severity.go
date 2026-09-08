@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package severity classifies a raw log line into a severity name and number.
 //
 // Observe's "errors" preset compares lowerUTF8(SeverityText) against 'error',

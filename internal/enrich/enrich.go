@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package enrich turns container metadata into ClickHouse row fields.
 //
 // The agent reads Docker labels directly for kive.bucket, kive.job, and

@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 Kiruba Sankar Swaminathan
+# SPDX-License-Identifier: Apache-2.0
+
 # Local test stack without docker compose networking (avoids bridge/iptables).
 #
 #   test/test-stack.sh up

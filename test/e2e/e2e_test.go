@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package e2e wires the real supervisor to the real writer over a fake Docker
 // daemon and a fake ClickHouse, exercising the behaviours that only appear when
 // the whole pipeline runs together: backpressure, outage recovery, and cursor

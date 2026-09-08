@@ -1,3 +1,6 @@
+// Copyright 2026 Kiruba Sankar Swaminathan
+// SPDX-License-Identifier: Apache-2.0
+
 // Package dockerlogs discovers containers and streams their logs.
 //
 // Everything is read through the Docker Engine API rather than by tailing log

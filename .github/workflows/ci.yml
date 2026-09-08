@@ -1,3 +1,6 @@
+# Copyright 2026 Kiruba Sankar Swaminathan
+# SPDX-License-Identifier: Apache-2.0
+
 name: CI
 
 on:
@@ -25,6 +28,9 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code go.mod go.sum
+
+      - name: Verify license headers
+        run: make license-check
 
       - name: Vet
         run: go vet ./...

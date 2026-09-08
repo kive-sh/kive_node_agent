@@ -1,10 +1,13 @@
+# Copyright 2026 Kiruba Sankar Swaminathan
+# SPDX-License-Identifier: Apache-2.0
+
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w \
   -X github.com/kive-sh/kive_node_agent/internal/version.Version=$(VERSION) \
   -X github.com/kive-sh/kive_node_agent/internal/version.Commit=$(COMMIT)
 
-.PHONY: all build test race vet lint fmt tidy image integration smoke smoke-down test-up test-down test-integration clean
+.PHONY: all build test race vet lint fmt tidy license-check image integration smoke smoke-down test-up test-down test-integration clean
 
 all: vet test build
 
@@ -29,6 +32,9 @@ fmt:
 
 tidy:
 	go mod tidy
+
+license-check:
+	sh scripts/license-check.sh
 
 image:
 	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) -t kive-node-agent:$(VERSION) .

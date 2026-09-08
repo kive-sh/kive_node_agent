@@ -1,3 +1,6 @@
+# Copyright 2026 Kiruba Sankar Swaminathan
+# SPDX-License-Identifier: Apache-2.0
+
 # Local test stack: ClickHouse, a log spewer, and the agent.
 #
 # Prefer `make test-up`, which runs test/test-stack.sh with plain docker run

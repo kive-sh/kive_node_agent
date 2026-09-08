@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 Kiruba Sankar Swaminathan
+# SPDX-License-Identifier: Apache-2.0
+
 # Asserts that the agent ships logs into ClickHouse and that restarting a
 # watched container leaves no gap in the spewer's counter.
 set -eu
