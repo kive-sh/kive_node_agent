@@ -1,0 +1,112 @@
+# End-to-end smoke test: a real ClickHouse, a log-spewing container, and the
+# agent between them.
+#
+# ClickHouse is served over TLS because that is the only transport the kive
+# deployment exposes, so a plaintext smoke test would exercise a path that does
+# not exist in production. Certificates are generated on the fly and the agent
+# runs with --clickhouse-insecure-skip-verify, since a throwaway CA is not worth
+# distributing.
+#
+#   make smoke        run it
+#   make smoke-down   tear it down
+
+name: kive-node-agent-smoke
+
+services:
+  # Generates a self-signed certificate with an IP SAN, matching how kive issues
+  # certificates and how the agent connects (by address, not hostname).
+  certs:
+    image: alpine/openssl:latest
+    volumes:
+      - certs:/certs
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ -f /certs/server.crt ]; then exit 0; fi
+        openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+          -subj "/CN=clickhouse" \
+          -addext "subjectAltName=DNS:clickhouse,DNS:localhost,IP:127.0.0.1" \
+          -keyout /certs/server.key -out /certs/server.crt
+        chmod 0644 /certs/server.key /certs/server.crt
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    volumes:
+      - certs:/etc/clickhouse-server/certs:ro
+      - ./clickhouse-tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro
+      - ./clickhouse-users.xml:/etc/clickhouse-server/users.d/smoke.xml:ro
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Emits a monotonically increasing counter, persisted across restarts, so a
+  # gap in the sequence is unambiguous evidence of lost logs.
+  spewer:
+    image: alpine:3.20
+    container_name: kive_smoke_spewer
+    restart: unless-stopped
+    labels:
+      kive.bucket: smoke
+      kive.job: spewer
+      kive.allocation: smoke-alloc
+    volumes:
+      - ./spewer.sh:/spewer.sh:ro
+      - spewer-state:/state
+    entrypoint: ["/bin/sh", "/spewer.sh"]
+    logging:
+      driver: local
+      options: { max-size: "10m", max-file: "3" }
+
+  agent:
+    # Tagged so an image built elsewhere (a CI artifact, or a host build on a
+    # machine where the build container has no DNS) can be dropped in without
+    # rebuilding here.
+    image: kive-node-agent:smoke
+    build:
+      context: ../..
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./clickhouse_password:/secrets/clickhouse_password:ro
+      - agent-data:/data
+    user: "0:0"
+    mem_limit: 256m
+    memswap_limit: 256m
+    environment:
+      GOMEMLIMIT: 204MiB
+      GOMAXPROCS: "1"
+    command:
+      - --clickhouse-addr=clickhouse:8443
+      - --clickhouse-insecure-skip-verify
+      - --listen=0.0.0.0:8080
+      - --container-allowlist=^/docker/kive_smoke_
+      - --batch-timeout=500ms
+      - --log-level=debug
+
+  smoke:
+    image: alpine:3.20
+    depends_on:
+      agent:
+        condition: service_started
+      spewer:
+        condition: service_started
+    volumes:
+      - ./smoke.sh:/smoke.sh:ro
+      # Restarting the spewer mid-test is the point, so this needs the socket.
+      - /var/run/docker.sock:/var/run/docker.sock
+    entrypoint: ["/bin/sh", "/smoke.sh"]
+
+volumes:
+  certs:
+  spewer-state:
+  agent-data:

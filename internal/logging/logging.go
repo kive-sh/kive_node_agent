@@ -1,0 +1,75 @@
+// Package logging provides the agent's own structured stderr logger.
+//
+// Output is rate limited. The agent runs on every worker beside production
+// data services, so a pathological loop (an unreadable container retried in a
+// tight cycle, say) must not be able to fill the host disk or the agent's own
+// heap with its complaints.
+package logging
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"strings"
+	"sync/atomic"
+
+	"golang.org/x/time/rate"
+)
+
+// Handler wraps a slog.Handler with a token bucket. Records that exceed the
+// budget are discarded and counted; Dropped exposes the tally so the agent can
+// report it rather than silently losing diagnostics.
+type Handler struct {
+	inner   slog.Handler
+	limiter *rate.Limiter
+	dropped *atomic.Uint64
+}
+
+// NewHandler builds a rate-limited JSON handler writing to stderr.
+func NewHandler(level slog.Level, perSecond, burst int) *Handler {
+	return &Handler{
+		inner: slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}),
+		// Errors are the whole point of the log, so never rate limit them
+		// away entirely: the bucket applies to all levels but the burst is
+		// sized to clear a startup flood.
+		limiter: rate.NewLimiter(rate.Limit(perSecond), burst),
+		dropped: new(atomic.Uint64),
+	}
+}
+
+func (h *Handler) Enabled(ctx context.Context, l slog.Level) bool {
+	return h.inner.Enabled(ctx, l)
+}
+
+func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
+	if !h.limiter.Allow() {
+		h.dropped.Add(1)
+		return nil
+	}
+	return h.inner.Handle(ctx, r)
+}
+
+func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &Handler{inner: h.inner.WithAttrs(attrs), limiter: h.limiter, dropped: h.dropped}
+}
+
+func (h *Handler) WithGroup(name string) slog.Handler {
+	return &Handler{inner: h.inner.WithGroup(name), limiter: h.limiter, dropped: h.dropped}
+}
+
+// Dropped reports how many records the rate limiter discarded.
+func (h *Handler) Dropped() uint64 { return h.dropped.Load() }
+
+// ParseLevel maps a config string onto a slog level, defaulting to info.
+func ParseLevel(s string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}

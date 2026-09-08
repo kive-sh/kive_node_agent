@@ -1,0 +1,51 @@
+# Development compose for kive_node_agent.
+#
+# The memory ladder is the same one the other observe jobs use: a hard cgroup
+# limit, a Go soft limit under it, and fixed in-process caps under that. An
+# observer must degrade before the workload it watches does, which is what
+# oom_score_adj encodes.
+
+services:
+  kive_node_agent:
+    build:
+      context: .
+      args:
+        VERSION: dev
+    image: kive-node-agent:dev
+    # Host networking so the worker IP written to client.address is the address
+    # ClickHouse and Prometheus actually reach.
+    network_mode: host
+    restart: unless-stopped
+    init: true
+    user: "0:0"
+    stop_grace_period: 20s
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    pids_limit: 256
+
+    mem_limit: 256m
+    memswap_limit: 256m
+    oom_score_adj: 500
+
+    environment:
+      # 80% of mem_limit, leaving headroom for non-heap memory the cgroup counts.
+      GOMEMLIMIT: 204MiB
+      GOMAXPROCS: "1"
+
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./certs/ca-trust.crt:/certs/ca-trust.crt:ro
+      - ./secrets/clickhouse_password:/secrets/clickhouse_password:ro
+      # The only writable path, which is what lets read_only hold.
+      - ./data:/data:z
+
+    command:
+      - --clickhouse-addr=127.0.0.1:8443
+      - --listen=0.0.0.0:8080
+
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

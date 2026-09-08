@@ -1,0 +1,49 @@
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+LDFLAGS := -s -w \
+  -X github.com/kive-sh/kive_node_agent/internal/version.Version=$(VERSION) \
+  -X github.com/kive-sh/kive_node_agent/internal/version.Commit=$(COMMIT)
+
+.PHONY: all build test race vet lint fmt tidy image integration smoke smoke-down clean
+
+all: vet test build
+
+build:
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/kive-node-agent ./cmd/kive-node-agent
+
+test:
+	go test ./...
+
+# The pipeline is entirely concurrent, so the race detector is the real gate.
+race:
+	go test -race ./...
+
+vet:
+	go vet ./...
+
+lint:
+	golangci-lint run
+
+fmt:
+	gofmt -w $(shell find . -name '*.go' -not -path './vendor/*')
+
+tidy:
+	go mod tidy
+
+image:
+	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) -t kive-node-agent:$(VERSION) .
+
+# Schema, insert, and the Observe guided query against a real ClickHouse.
+# Skipped unless KIVE_TEST_CLICKHOUSE_ADDR points at a server.
+integration:
+	go test -tags integration ./test/integration/...
+
+# End-to-end check against a real ClickHouse and a log-spewing container.
+smoke:
+	docker compose -f test/smoke/docker-compose.yml up --build --abort-on-container-exit --exit-code-from smoke
+
+smoke-down:
+	docker compose -f test/smoke/docker-compose.yml down -v
+
+clean:
+	rm -rf bin

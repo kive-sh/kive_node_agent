@@ -1,0 +1,7 @@
+.git
+bin
+data
+certs
+secrets
+test/smoke
+*.md
