@@ -63,6 +63,8 @@ type Config struct {
 	// MaxLabelLength bounds each Docker label value a tail retains. Zero keeps
 	// them whole.
 	MaxLabelLength int
+	// Multiline joins stack traces and other wrapped records into one Body.
+	Multiline bool
 }
 
 // truncationMarker is appended to a line clipped at MaxLineBytes so the

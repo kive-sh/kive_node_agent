@@ -50,6 +50,7 @@ type Config struct {
 	MaxLabelLength int
 	LogPerSecond   int
 	LogBurst       int
+	Multiline      bool
 
 	// Identity stamped onto every row.
 	HostName      string
@@ -117,6 +118,7 @@ func Parse(args []string) (*Config, error) {
 		maxLabelLen = fs.Int("max-label-length", 512, "Maximum attribute value length")
 		perSecond   = fs.Int("log-per-second", defPerSecond, "Per-container live line rate limit")
 		burst       = fs.Int("log-burst", defBurst, "Per-container live line burst")
+		multiline   = fs.String("multiline", "on", "Multiline log joining: on joins wrapped records; off passes each line through")
 
 		clientAddr = fs.String("client-address", "", "Value for SourceIP; defaults to the detected worker IP")
 
@@ -159,8 +161,13 @@ func Parse(args []string) (*Config, error) {
 		"proc-root":                "PROC_ROOT",
 		"container-metrics":        "CONTAINER_METRICS",
 		"cgroupfs-root":            "CGROUPFS_ROOT",
+		"multiline":                "MULTILINE",
 	}); err != nil {
 		return nil, err
+	}
+	mlMode := strings.TrimSpace(*multiline)
+	if !strings.EqualFold(mlMode, "on") && !strings.EqualFold(mlMode, "off") {
+		return nil, fmt.Errorf("--multiline %q must be on or off", mlMode)
 	}
 
 	cfg := &Config{
@@ -185,6 +192,7 @@ func Parse(args []string) (*Config, error) {
 		MaxLabelLength:      *maxLabelLen,
 		LogPerSecond:        *perSecond,
 		LogBurst:            *burst,
+		Multiline:           strings.EqualFold(mlMode, "on"),
 		ClientAddress:       strings.TrimSpace(*clientAddr),
 		CursorPath:          *cursorPath,
 		CursorFlushInterval: *cursorFlush,

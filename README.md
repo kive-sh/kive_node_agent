@@ -20,7 +20,13 @@ Docker containers --API--> kive_node_agent --HTTPS INSERT--> ClickHouse (kive.lo
 ## What the agent does
 
 **Log shipping.** Tails allowlisted containers through the Docker API and inserts
-lines directly into ClickHouse with at-least-once delivery. Enrichment reads
+lines directly into ClickHouse with at-least-once delivery. Multiline records
+such as stack traces are joined into one `Body` before insert: a line that
+starts with a datetime or `{` begins a new record, and following lines are
+appended until the next header, end of stream, or 250ms without further output
+on that stream. The joined record is capped at `--max-line-bytes`. Disable
+joining with `--multiline=off` when a job emits timestamp-less one-liners that
+must stay separate. Enrichment reads
 `kive.bucket`, `kive.job`, and `kive.allocation` from Docker labels into native
 columns. With `--clickhouse-create-schema` (the default), the agent creates
 `kive.logs` — a typed MergeTree table sized for Observe's guided query, not the
@@ -243,6 +249,7 @@ anything starts, so a bad value is an immediate non-zero exit.
 | `--container-allowlist` | empty | regex against `/docker/<name>` |
 | `--max-tails`, `--write-queue-size`, `--log-per-second`, `--log-burst` | derived | scale with the cgroup limit |
 | `--max-line-bytes` / `--max-label-length` | `16384` / `512` | raising the line cap multiplies through every buffer; see below |
+| `--multiline` | `on` | join wrapped records into one row; `off` passes each Docker line through |
 | `--client-address` | detected worker IP | becomes `SourceIP` |
 | `--cursor-path` | `/data/cursors.json` | |
 | `--wal-dir` | `<cursor-dir>/wal` | on-disk overflow spool |

@@ -153,6 +153,45 @@ func (t *tail) consume(ctx context.Context, stream io.ReadCloser, resumeTS time.
 		}
 	}()
 
+	ml := newMultilineSession(multilineConfig{
+		enabled:  t.cfg.Multiline,
+		maxBytes: t.cfg.MaxLineBytes,
+		deliver: func(streamName string, ts time.Time, body string, truncated bool) error {
+			if truncated {
+				t.m.LinesTruncated.Inc()
+				body += truncationMarker
+			}
+
+			hash := cursor.HashLine(body)
+			if checking {
+				if ts.After(resumeTS) {
+					checking = false
+				} else if t.cur.Seen(t.container.Name, ts, hash) {
+					t.m.LinesDuplicate.Inc()
+					return nil
+				}
+			}
+
+			if catchup && time.Since(ts) < liveThreshold {
+				catchup = false
+				t.m.Catchup.Dec()
+			}
+			if !catchup && !t.limiter.Allow() {
+				t.m.LinesDropped.WithLabelValues("rate_limit").Inc()
+				return nil
+			}
+
+			return t.sink.Write(ctx, Line{
+				Container: t.container,
+				Timestamp: ts,
+				Stream:    streamName,
+				Body:      body,
+				Hash:      hash,
+			})
+		},
+	})
+	defer func() { _ = ml.close() }()
+
 	emit := func(streamName string, line []byte, truncated bool) error {
 		ts, body, ok := splitTimestamp(line)
 		if !ok {
@@ -168,38 +207,9 @@ func (t *tail) consume(ctx context.Context, stream io.ReadCloser, resumeTS time.
 		if body == "" {
 			return nil
 		}
-		if truncated {
-			t.m.LinesTruncated.Inc()
-			body += truncationMarker
-		}
 		t.m.LinesRead.Inc()
 
-		hash := cursor.HashLine(body)
-		if checking {
-			if ts.After(resumeTS) {
-				checking = false
-			} else if t.cur.Seen(t.container.Name, ts, hash) {
-				t.m.LinesDuplicate.Inc()
-				return nil
-			}
-		}
-
-		if catchup && time.Since(ts) < liveThreshold {
-			catchup = false
-			t.m.Catchup.Dec()
-		}
-		if !catchup && !t.limiter.Allow() {
-			t.m.LinesDropped.WithLabelValues("rate_limit").Inc()
-			return nil
-		}
-
-		return t.sink.Write(ctx, Line{
-			Container: t.container,
-			Timestamp: ts,
-			Stream:    streamName,
-			Body:      body,
-			Hash:      hash,
-		})
+		return ml.add(ctx, streamName, ts, body, truncated)
 	}
 
 	if t.container.Tty {

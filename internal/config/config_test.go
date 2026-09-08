@@ -70,6 +70,9 @@ func TestParseDefaults(t *testing.T) {
 	if cfg.ProcRoot != "/proc" {
 		t.Errorf("proc root = %q, want /proc", cfg.ProcRoot)
 	}
+	if !cfg.Multiline {
+		t.Error("multiline should default on")
+	}
 }
 
 func TestClickHouseAddrIsRequired(t *testing.T) {
@@ -434,5 +437,25 @@ func TestNodeMetricsCanBeDisabled(t *testing.T) {
 	}
 	if cfg.NodeMetrics {
 		t.Fatal("node metrics should be off when disabled")
+	}
+}
+
+func TestMultilineCanBeDisabled(t *testing.T) {
+	cfg, err := Parse(baseArgs(t, "--multiline=off"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Multiline {
+		t.Fatal("multiline should be off when disabled")
+	}
+}
+
+func TestMultilineMustBeOnOrOff(t *testing.T) {
+	_, err := Parse(baseArgs(t, "--multiline=maybe"))
+	if err == nil {
+		t.Fatal("invalid multiline value should be rejected")
+	}
+	if !strings.Contains(err.Error(), "multiline") {
+		t.Errorf("error should name multiline, got: %v", err)
 	}
 }
