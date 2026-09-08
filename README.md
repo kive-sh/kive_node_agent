@@ -2,26 +2,45 @@ SPDX-License-Identifier: Apache-2.0
 
 # kive_node_agent
 
-A node-level log agent. It runs in a container on every worker, reads every
-other container's logs through the Docker Engine API, and **inserts them
-directly into ClickHouse**.
+A node-level agent for kive workers. One container per worker tails allowlisted
+Docker jobs, ships logs into ClickHouse, and scrapes Coroot-compatible host and
+container resource metrics on the same `/metrics` endpoint.
+
+- **Logs** — Docker Engine API → `kive.logs` in ClickHouse (Observe contract)
+- **Host metrics** — `node_resources_*` from worker procfs (on by default)
+- **Container metrics** — `container_resources_*` from cgroupfs (on by default)
+- **Health** — `/healthz` and `/metrics` on `--listen` (default `:8080`)
 
 ```
 Docker containers --API--> kive_node_agent --HTTPS INSERT--> ClickHouse (kive.logs)
+        |                         |
+        +--- cgroup/procfs --------+---- Prometheus scrape (/metrics)
 ```
 
 ## What the agent does
 
-**Enrichment.** The agent reads `kive.bucket`, `kive.job`, and
-`kive.allocation` from Docker labels and writes them as native ClickHouse
-columns.
-
-**Schema.** With `--clickhouse-create-schema` (the default), the agent creates
+**Log shipping.** Tails allowlisted containers through the Docker API and inserts
+lines directly into ClickHouse with at-least-once delivery. Enrichment reads
+`kive.bucket`, `kive.job`, and `kive.allocation` from Docker labels into native
+columns. With `--clickhouse-create-schema` (the default), the agent creates
 `kive.logs` — a typed MergeTree table sized for Observe's guided query, not the
-OTel exporter layout.
+OTel exporter layout. Pipeline counters include
+`kive_log_errors_total{source_bucket,source_job}`. See **Delivery semantics**
+and **Metrics** for WAL, cursors, and the full series list.
 
-**Error counting.** The agent emits `kive_log_errors_total{source_bucket,
-source_job}` on its `/metrics` endpoint.
+**Host observability.** With `--node-metrics` (default), reads the worker procfs
+and emits Coroot-compatible `node_resources_*` series. Requires **`pid: host`**
+or a proc bind mount — see **Host resources** below and **Configuration**.
+
+**Container observability.** With `--container-metrics` (default), reads cgroup
+statistics for allowlisted running containers and emits Coroot-compatible
+`container_resources_*`, `container_info`, and `container_restarts_total`.
+Requires the Docker socket, **`pid: host`**, and a cgroup bind mount — see
+**Container resources** below and **Configuration**.
+
+**Operability.** Exposes pipeline, node, and container metric families on
+`/metrics`, readiness on `/healthz`, and ships as
+`ghcr.io/kive-sh/kive_node_agent` (see **Development**).
 
 ## The contract with Observe
 
@@ -109,6 +128,10 @@ not set in the environment, the agent derives one rather than letting the heap
 grow until the OOM killer fires.
 
 ## Metrics
+
+The agent exposes three metric families on the same `/metrics` endpoint:
+pipeline (`kive_node_agent_*`), host (`node_resources_*`), and container
+(`container_resources_*`).
 
 `GET /metrics` on `--listen` (default `0.0.0.0:8080`), from a private registry,
 including the Go and process collectors so heap can be compared against
