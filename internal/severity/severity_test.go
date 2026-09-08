@@ -32,6 +32,21 @@ func TestClassify(t *testing.T) {
 		{"json warn", `{"level":"warn"}`, TextWarn, NumberWarn},
 		{"json debug", `{"level":"debug"}`, TextDebug, NumberDebug},
 
+		{"logfmt error", "2026-09-08T17:55:37.313Z level=error upstream refused", TextError, NumberError},
+		{"logfmt error quoted", `service=foo level="error"`, TextError, NumberError},
+		{"logfmt severity warn", "severity=warn retrying", TextWarn, NumberWarn},
+		{"logfmt lvl debug", "lvl=debug trace on", TextDebug, NumberDebug},
+
+		{"log4j warn", "2026-09-08 13:55:37,313 [myid:] - WARN [SendWorker:3] - Send worker leaving thread", TextWarn, NumberWarn},
+		{"python error", "2026-09-08 10:00:00,000 ERROR root: boom", TextError, NumberError},
+
+		{"jvm exception", "java.lang.InterruptedException: null", TextError, NumberError},
+		{"jvm exception with stack", "java.lang.InterruptedException: null\nat org.apache.zookeeper.server.quorum.QuorumCnxManager.run(QuorumCnxManager.java:1274)", TextError, NumberError},
+		{"python traceback", "Traceback (most recent call last):", TextError, NumberError},
+		{"go panic", "panic: boom", TextError, NumberError},
+		{"go goroutine", "goroutine 1 [running]:", TextError, NumberError},
+		{"caused by", "Caused by: java.io.IOException: reset", TextError, NumberError},
+
 		{"default is info", "just a normal line", TextInfo, NumberInfo},
 		{"empty", "", TextInfo, NumberInfo},
 		{"info stays info", `{"level":"info","msg":"ready"}`, TextInfo, NumberInfo},
@@ -101,6 +116,9 @@ func TestClassifyScannerEdges(t *testing.T) {
 		{"json value must be quoted", `{"level":error}`, TextInfo},
 		{"second level field still counts", `{"level":"info","level":"error"}`, TextError},
 		{"level word alone is not a level", `level error`, TextInfo},
+		{"stray stack frame stays info", "at org.apache.zookeeper.server.quorum.QuorumCnxManager.run(QuorumCnxManager.java:1274)", TextInfo},
+		{"info header stack with error word stays info", "2026-09-08 10:00:00 INFO starting\nat com.example.ErrorHandler.run", TextInfo},
+		{"logfmt unknown key ignored", `loglevel=error`, TextInfo},
 		{"trailing quote only", `unterminated "`, TextInfo},
 		{"a long run of brackets stays info", strings.Repeat("[x]", 500), TextInfo},
 		{"a long run of quotes stays info", strings.Repeat(`"a"`, 500), TextInfo},

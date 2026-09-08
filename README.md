@@ -64,7 +64,10 @@ ORDER BY Timestamp DESC
 ```
 
 So `Timestamp`, `Body`, `SeverityText`, `Job`, `Allocation`, and `SourceIP` are
-a contract, not an implementation detail.
+a contract, not an implementation detail. The agent sets `SeverityText` from
+explicit level markers (`[ERROR]`, JSON `"level"`, logfmt `level=error`, Log4j
+`WARN`, Python `ERROR`) and from exception records whose first line is a JVM,
+Python, or Go panic.
 
 ## Delivery semantics
 

@@ -259,6 +259,52 @@ func TestWriteMapsRowOntoSchemaColumns(t *testing.T) {
 	}
 }
 
+func TestWriteMapsLog4jSeverity(t *testing.T) {
+	h := newHarness(t, Config{BatchSize: 1})
+	stop := h.start(t)
+
+	ts := time.Date(2026, 9, 8, 13, 55, 37, 313000000, time.UTC)
+	body := "2026-09-08 13:55:37,313 [myid:] - WARN [SendWorker:3] - Send worker leaving thread"
+	if err := h.writer.Write(context.Background(), testLine("bkt7-zookeeper", body, ts)); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+
+	rows := h.conn.delivered()
+	if len(rows) != 1 {
+		t.Fatalf("delivered %d rows, want 1", len(rows))
+	}
+	if got := rows[0][1]; got != "WARN" {
+		t.Errorf("SeverityText = %v, want WARN", got)
+	}
+	if got := rows[0][2]; got != uint8(13) {
+		t.Errorf("SeverityNumber = %v, want 13", got)
+	}
+}
+
+func TestWriteMapsExceptionStackSeverity(t *testing.T) {
+	h := newHarness(t, Config{BatchSize: 1})
+	stop := h.start(t)
+
+	ts := time.Date(2026, 9, 8, 13, 55, 37, 0, time.UTC)
+	body := "java.lang.InterruptedException: null\nat org.apache.zookeeper.server.quorum.QuorumCnxManager.run(QuorumCnxManager.java:1274)"
+	if err := h.writer.Write(context.Background(), testLine("bkt7-zookeeper", body, ts)); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+
+	rows := h.conn.delivered()
+	if len(rows) != 1 {
+		t.Fatalf("delivered %d rows, want 1", len(rows))
+	}
+	if got := rows[0][1]; got != "ERROR" {
+		t.Errorf("SeverityText = %v, want ERROR for Observe's errors preset", got)
+	}
+	if got := rows[0][2]; got != uint8(17) {
+		t.Errorf("SeverityNumber = %v, want 17", got)
+	}
+}
+
 func TestBatchesFillToBatchSize(t *testing.T) {
 	h := newHarness(t, Config{BatchSize: 5, BatchTimeout: time.Hour})
 	stop := h.start(t)

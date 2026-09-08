@@ -4,8 +4,10 @@
 // Package severity classifies a raw log line into a severity name and number.
 //
 // Observe's "errors" preset compares lowerUTF8(SeverityText) against 'error',
-// so the classifier recognises a level name in brackets, as in "[ERROR]", or as
-// a JSON field, as in `"level":"error"`.
+// so the classifier recognises explicit level markers in brackets ("[ERROR]"),
+// JSON ("level":"error"), logfmt (level=error), uppercase header tokens
+// (Log4j " - WARN", Python " ERROR root:"), and exception records whose first
+// line is a JVM, Python, or Go panic without any level token.
 //
 // It is hand-written rather than regexp-based because it runs on every line the
 // agent reads, and the regexp form cost tens of microseconds on a long line that
@@ -45,9 +47,9 @@ const jsonLevelKey = `"level"`
 // severity wins, so a line mentioning both FATAL and ERROR reports FATAL.
 // Anything unrecognized is INFO, matching the collector's default.
 func Classify(body string) (string, uint8) {
-	number := bracketLevel(body)
-	if number < NumberFatal {
-		if n := jsonLevel(body); n > number {
+	number := structuredLevel(body)
+	if number == 0 {
+		if n := exceptionLevel(firstLine(body)); n > 0 {
 			number = n
 		}
 	}
@@ -64,6 +66,27 @@ func Classify(body string) (string, uint8) {
 	default:
 		return TextInfo, NumberInfo
 	}
+}
+
+// structuredLevel returns the most severe explicit level marker in body.
+func structuredLevel(body string) uint8 {
+	number := bracketLevel(body)
+	if number < NumberFatal {
+		if n := jsonLevel(body); n > number {
+			number = n
+		}
+	}
+	if number < NumberFatal {
+		if n := logfmtLevel(body); n > number {
+			number = n
+		}
+	}
+	if number < NumberFatal {
+		if n := headerTokenLevel(firstLine(body)); n > number {
+			number = n
+		}
+	}
+	return number
 }
 
 // bracketLevel finds the most severe bracketed level name, as in "[ERROR]".
@@ -130,6 +153,184 @@ func jsonLevel(body string) uint8 {
 		i = end
 	}
 	return best
+}
+
+// logfmtLevel finds the most severe logfmt field such as level=error or
+// severity="warn". Keys are matched case-insensitively.
+func logfmtLevel(body string) uint8 {
+	var best uint8
+	for i := 0; i < len(body); i++ {
+		if body[i] != '=' {
+			continue
+		}
+		keyStart := i
+		for keyStart > 0 && isLogfmtKeyChar(body[keyStart-1]) {
+			keyStart--
+		}
+		if keyStart == i || (keyStart > 0 && isLogfmtKeyChar(body[keyStart-1])) {
+			continue
+		}
+		key := body[keyStart:i]
+		if !isLogfmtKey(key) {
+			continue
+		}
+
+		k := skipSpace(body, i+1)
+		word, end, ok := logfmtValue(body, k)
+		if !ok {
+			continue
+		}
+		if n := levelFromWord(word); n > best {
+			if best = n; best == NumberFatal {
+				return best
+			}
+		}
+		i = end - 1
+	}
+	return best
+}
+
+func isLogfmtKey(key string) bool {
+	switch len(key) {
+	case 3:
+		return equalFold(key, "lvl")
+	case 5:
+		return equalFold(key, "level")
+	case 8:
+		return equalFold(key, "severity")
+	}
+	return false
+}
+
+func isLogfmtKeyChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func logfmtValue(s string, start int) (string, int, bool) {
+	if start >= len(s) {
+		return "", 0, false
+	}
+	if s[start] == '"' {
+		return wordUntil(s, start+1, '"')
+	}
+	end := start
+	for end < len(s) {
+		switch s[end] {
+		case ' ', '\t', ',', '\n', '\r', '\v', '\f':
+			return s[start:end], end, true
+		default:
+			end++
+		}
+	}
+	if end == start {
+		return "", 0, false
+	}
+	return s[start:end], end, true
+}
+
+// headerTokenLevel finds the most severe all-caps level token on a single line,
+// as in Log4j " - WARN [" or Python " ERROR root:".
+func headerTokenLevel(line string) uint8 {
+	var best uint8
+	for i := 0; i < len(line); {
+		if line[i] < 'A' || line[i] > 'Z' {
+			i++
+			continue
+		}
+		// An unclosed bracket such as "[ERROR unterminated" is not a level.
+		if i > 0 && line[i-1] == '[' {
+			i++
+			continue
+		}
+		start := i
+		for i < len(line) && line[i] >= 'A' && line[i] <= 'Z' {
+			i++
+		}
+		if n := levelFromWord(line[start:i]); n > best {
+			if best = n; best == NumberFatal {
+				return best
+			}
+		}
+	}
+	return best
+}
+
+// exceptionLevel classifies a first line that carries no explicit level token
+// but is clearly an exception or panic record.
+func exceptionLevel(line string) uint8 {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return 0
+	}
+	if hasPrefixFold(line, "Caused by:") {
+		return NumberError
+	}
+	if strings.HasPrefix(line, "Traceback (") {
+		return NumberError
+	}
+	if strings.HasPrefix(line, "panic:") {
+		return NumberError
+	}
+	if goroutinePanic(line) {
+		return NumberError
+	}
+	if jvmException(line) {
+		return NumberError
+	}
+	return 0
+}
+
+func goroutinePanic(line string) bool {
+	if !strings.HasPrefix(line, "goroutine ") {
+		return false
+	}
+	i := len("goroutine ")
+	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	return i > len("goroutine ") && strings.HasPrefix(line[i:], " [")
+}
+
+func jvmException(line string) bool {
+	for _, suffix := range []string{"Exception", "Error", "Throwable"} {
+		j := strings.LastIndex(line, suffix)
+		if j <= 0 {
+			continue
+		}
+		rest := line[j+len(suffix):]
+		if rest != "" && rest[0] != ':' && rest[0] != ' ' {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func firstLine(body string) string {
+	if i := strings.IndexByte(body, '\n'); i >= 0 {
+		return body[:i]
+	}
+	return body
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		c := s[i]
+		p := prefix[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if p >= 'A' && p <= 'Z' {
+			p += 'a' - 'A'
+		}
+		if c != p {
+			return false
+		}
+	}
+	return true
 }
 
 // wordUntil returns the run of bytes from start up to close, and the offset just
