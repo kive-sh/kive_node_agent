@@ -1028,6 +1028,7 @@ func loadAck(dir string) (ackState, error) {
 	if err := json.Unmarshal(data, &ack); err != nil {
 		// A torn ack pointer must not stop the agent. Replaying the whole
 		// spool duplicates rows, which at-least-once delivery permits.
+		//nolint:nilerr // Discarding the parse error is the recovery.
 		return ackState{Segment: 1, Offset: 0}, nil
 	}
 	if ack.Segment == 0 {

@@ -648,7 +648,7 @@ func TestCapCountsTheUndeletedAckedPrefix(t *testing.T) {
 		}
 		onDisk += size
 	}
-	if onDisk > 2048+int64(l.segmentSize) {
+	if onDisk > 2048+l.segmentSize {
 		t.Fatalf("wal occupies %d bytes against a 2048-byte cap", onDisk)
 	}
 }
