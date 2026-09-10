@@ -77,6 +77,10 @@ type Config struct {
 	ContainerMetrics bool
 	CgroupfsRoot     string
 
+	// MetricsInterval is how often node and container resource metrics are
+	// sampled off the /metrics request path.
+	MetricsInterval time.Duration
+
 	// MemoryLimitMB is the detected cgroup budget that derived defaults came
 	// from. Reported at startup so an operator can see what the agent sized
 	// itself against.
@@ -137,6 +141,7 @@ func Parse(args []string) (*Config, error) {
 
 		containerMetrics = fs.Bool("container-metrics", true, "Expose container_resources_* metrics from cgroupfs")
 		cgroupfsRoot     = fs.String("cgroupfs-root", "/sys/fs/cgroup", "Cgroupfs root (use /host/sys/fs/cgroup with a bind mount)")
+		metricsInterval  = fs.Duration("metrics-interval", 5*time.Second, "Background sampling interval for node and container resource metrics")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -161,6 +166,7 @@ func Parse(args []string) (*Config, error) {
 		"proc-root":                "PROC_ROOT",
 		"container-metrics":        "CONTAINER_METRICS",
 		"cgroupfs-root":            "CGROUPFS_ROOT",
+		"metrics-interval":         "METRICS_INTERVAL",
 		"multiline":                "MULTILINE",
 	}); err != nil {
 		return nil, err
@@ -205,6 +211,7 @@ func Parse(args []string) (*Config, error) {
 		ProcRoot:            strings.TrimSpace(*procRoot),
 		ContainerMetrics:    *containerMetrics,
 		CgroupfsRoot:        strings.TrimSpace(*cgroupfsRoot),
+		MetricsInterval:     *metricsInterval,
 		MemoryLimitMB:       memMB,
 	}
 
@@ -259,6 +266,9 @@ func (c *Config) finalize() error {
 	}
 	if c.ResyncInterval <= 0 || c.CursorFlushInterval <= 0 || c.ShutdownTimeout <= 0 || c.CHTimeout <= 0 {
 		return errors.New("interval and timeout flags must be positive")
+	}
+	if c.MetricsInterval <= 0 {
+		return errors.New("--metrics-interval must be positive")
 	}
 	if c.Listen == "" {
 		return errors.New("--listen must not be empty")

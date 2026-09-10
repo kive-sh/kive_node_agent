@@ -29,6 +29,17 @@ func newRestartTracker() *restartTracker {
 // Docker's RestartCount only increments for restart-policy recoveries, not manual
 // restarts. Like Coroot, we also count when State.StartedAt moves forward for
 // the same container name.
+// prune drops restart state for containers not seen in the current sample.
+func (rt *restartTracker) prune(keep map[string]struct{}) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for id := range rt.byContainer {
+		if _, ok := keep[id]; !ok {
+			delete(rt.byContainer, id)
+		}
+	}
+}
+
 func (rt *restartTracker) observe(containerID, startedAt string, dockerCount uint64) uint64 {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()

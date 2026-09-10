@@ -10,20 +10,25 @@ import (
 	"log/slog"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/kive-sh/kive_node_agent/internal/metricsnap"
 )
 
-// RegisterFixtures adds the host resource collector with deterministic interface
-// addresses for tests (see testdata/proc/1/net/dev).
-func RegisterFixtures(reg *prometheus.Registry, procRoot string, log *slog.Logger) error {
-	c := NewCollector(procRoot, log)
-	c.interfaceAddrs = func(name string) ([]string, error) {
+// RegisterFixtures adds the staged host resource collector with deterministic
+// interface addresses for tests (see testdata/proc/1/net/dev).
+func RegisterFixtures(reg *prometheus.Registry, procRoot string, log *slog.Logger) (*Sampler, error) {
+	inner := NewCollector(procRoot, log)
+	inner.interfaceAddrs = func(name string) ([]string, error) {
 		if name == "eth0" {
 			return []string{"192.168.1.10"}, nil
 		}
 		return nil, nil
 	}
-	if err := reg.Register(c); err != nil {
-		return fmt.Errorf("register node metrics fixtures collector: %w", err)
+	snap := metricsnap.New(inner)
+	if err := reg.Register(snap); err != nil {
+		return nil, fmt.Errorf("register node metrics fixtures collector: %w", err)
 	}
-	return nil
+	s := &Sampler{snap: snap}
+	s.Sample()
+	return s, nil
 }

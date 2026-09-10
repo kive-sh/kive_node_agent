@@ -144,8 +144,12 @@ pipeline (`kive_node_agent_*`), host (`node_resources_*`), and container
 
 `GET /metrics` on `--listen` (default `0.0.0.0:8080`), from a private registry,
 including the Go and process collectors so heap can be compared against
-`GOMEMLIMIT`. `/healthz` returns 200 once Docker, the schema check and
-ClickHouse are all good, and 503 otherwise.
+`GOMEMLIMIT`. Host and container resource series are sampled on a background
+ticker and served from the last snapshot, so scrapes do not run Docker or
+cgroup I/O on the request path. Freshness is controlled by
+`--metrics-interval` (default `5s`). Pipeline counters remain live.
+`/healthz` returns 200 once Docker, the schema check and ClickHouse are all
+good, and 503 otherwise.
 
 ### Agent pipeline (`kive_node_agent_*`)
 
@@ -263,6 +267,7 @@ anything starts, so a bad value is an immediate non-zero exit.
 | `--proc-root` | `/proc` | procfs root; use `/host/proc` with a bind mount |
 | `--container-metrics` | `true` | expose `container_resources_*` for allowlisted containers |
 | `--cgroupfs-root` | `/sys/fs/cgroup` | cgroupfs root; use `/host/sys/fs/cgroup` with a bind mount |
+| `--metrics-interval` | `5s` | background sampling interval for host and container resource metrics |
 
 Connections use the worker IP with `ServerName` unset, because kive issues
 certificates carrying IP SANs.

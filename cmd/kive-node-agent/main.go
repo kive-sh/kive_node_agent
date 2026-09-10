@@ -76,6 +76,7 @@ func run(args []string) error {
 		"proc_root", cfg.ProcRoot,
 		"container_metrics", cfg.ContainerMetrics,
 		"cgroupfs_root", cfg.CgroupfsRoot,
+		"metrics_interval", cfg.MetricsInterval,
 	)
 	warnIfBuffersExceedBudget(cfg, log)
 
@@ -83,11 +84,9 @@ func run(args []string) error {
 	if err := m.RegisterDroppedLogRecords(func() float64 { return float64(handler.Dropped()) }); err != nil {
 		return err
 	}
-	if cfg.NodeMetrics {
-		if err := nodemetrics.Register(m.Registry, cfg.ProcRoot, log); err != nil {
-			return err
-		}
-	}
+
+	metricsCtx, stopMetrics := context.WithCancel(context.Background())
+	defer stopMetrics()
 
 	// The HTTP surface comes up first and reports 503, so a scraper or an
 	// operator can see the agent exists and why it is not ready yet.
@@ -96,10 +95,19 @@ func run(args []string) error {
 		return err
 	}
 	defer func() {
+		stopMetrics()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = statusSrv.Shutdown(shutdownCtx)
 	}()
+
+	if cfg.NodeMetrics {
+		nodeSampler, err := nodemetrics.Register(m.Registry, cfg.ProcRoot, log)
+		if err != nil {
+			return err
+		}
+		go nodeSampler.Run(metricsCtx, cfg.MetricsInterval)
+	}
 
 	// One goroutine owns the OS signal channel for the whole process, and both
 	// startup and the steady state watch what it publishes. Registering the
@@ -141,9 +149,11 @@ func run(args []string) error {
 	m.DockerUp.Set(1)
 
 	if cfg.ContainerMetrics {
-		if err := containermetrics.Register(m.Registry, docker, cfg.Allowlist, cfg.ProcRoot, cfg.CgroupfsRoot, log); err != nil {
+		containerSampler, err := containermetrics.Register(m.Registry, docker, cfg.Allowlist, cfg.ProcRoot, cfg.CgroupfsRoot, log)
+		if err != nil {
 			return err
 		}
+		go containerSampler.Run(metricsCtx, cfg.MetricsInterval)
 	}
 
 	// A cursor store that cannot persist is a degradation, not a failure: the

@@ -38,10 +38,10 @@ func TestFullMetricsScrapeContainsAgentCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := nodemetrics.RegisterFixtures(m.Registry, nodeProc, log); err != nil {
+	if _, err := nodemetrics.RegisterFixtures(m.Registry, nodeProc, log); err != nil {
 		t.Fatal(err)
 	}
-	if err := containermetrics.RegisterFixtures(m.Registry, containerProc, containerCgroup, log); err != nil {
+	if _, err := containermetrics.RegisterFixtures(m.Registry, containerProc, containerCgroup, log); err != nil {
 		t.Fatal(err)
 	}
 

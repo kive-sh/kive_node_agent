@@ -31,6 +31,7 @@ type Collector struct {
 	selfID        string
 	taskstats     *taskstatsReader
 	restarts      *restartTracker
+	inspectCache  *inspectCache
 	log           *slog.Logger
 	scrapeTimeout time.Duration
 
@@ -49,6 +50,7 @@ func NewCollector(cli *client.Client, allowlist *regexp.Regexp, procRoot, cgroup
 		selfID:        dockerutil.SelfContainerID(),
 		taskstats:     newTaskstatsReader(log),
 		restarts:      newRestartTracker(),
+		inspectCache:  newInspectCache(),
 		log:           log,
 		scrapeTimeout: 10 * time.Second,
 	}
@@ -88,6 +90,12 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(containerMetricsUp, prometheus.GaugeValue, 0)
 		return
 	}
+
+	keep := make(map[string]struct{}, len(targets))
+	for _, t := range targets {
+		keep[t.ResourceID] = struct{}{}
+	}
+	c.restarts.prune(keep)
 
 	ok := len(targets) == 0
 	for _, t := range targets {
@@ -205,7 +213,7 @@ func (c *Collector) listTargets(ctx context.Context) ([]containerTarget, error) 
 	if c.list != nil {
 		return c.list(ctx, c.docker, c.allowlist, c.selfID)
 	}
-	return listContainers(ctx, c.docker, c.allowlist, c.selfID)
+	return c.inspectCache.targets(ctx, c.docker, c.allowlist, c.selfID)
 }
 
 func (c *Collector) aggregateDelays(pids []int) delayTotals {
