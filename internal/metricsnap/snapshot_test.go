@@ -13,7 +13,7 @@ import (
 
 type mockCollector struct {
 	collects atomic.Int64
-	up         prometheus.Desc
+	up       prometheus.Desc
 }
 
 func newMockCollector() *mockCollector {
@@ -104,15 +104,15 @@ func gaugeValue(t *testing.T, c prometheus.Collector) float64 {
 	ch := make(chan prometheus.Metric, 8)
 	c.Collect(ch)
 	close(ch)
-	for m := range ch {
-		var dm dto.Metric
-		if err := m.Write(&dm); err != nil {
-			t.Fatal(err)
-		}
-		return dm.GetGauge().GetValue()
+	m, ok := <-ch
+	if !ok {
+		t.Fatal("no metrics emitted")
 	}
-	t.Fatal("no metrics emitted")
-	return 0
+	var dm dto.Metric
+	if err := m.Write(&dm); err != nil {
+		t.Fatal(err)
+	}
+	return dm.GetGauge().GetValue()
 }
 
 type failCollector struct {
