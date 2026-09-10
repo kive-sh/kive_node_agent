@@ -14,6 +14,7 @@ import (
 	"context"
 	"regexp"
 	"time"
+	"unsafe"
 )
 
 // Container is the minimal metadata retained per tailed container. Inspect
@@ -86,9 +87,16 @@ func splitTimestamp(line []byte) (time.Time, string, bool) {
 	if i <= 0 {
 		return time.Time{}, string(line), false
 	}
-	ts, err := time.Parse(time.RFC3339Nano, string(line[:i]))
+	ts, err := time.Parse(time.RFC3339Nano, bytesToString(line[:i]))
 	if err != nil {
 		return time.Time{}, string(line), false
 	}
 	return ts, string(line[i+1:]), true
+}
+
+func bytesToString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }

@@ -180,17 +180,24 @@ func (sc *streamCoalesce) flushLocked() error {
 }
 
 func (sc *streamCoalesce) resetTimerLocked() {
-	if sc.timer != nil {
-		sc.timer.Stop()
+	if sc.timer == nil {
+		sc.timer = time.AfterFunc(sc.flushWait, func() {
+			sc.parent.mu.Lock()
+			defer sc.parent.mu.Unlock()
+			if sc.parent.closed {
+				return
+			}
+			_ = sc.flushLocked()
+		})
+		return
 	}
-	sc.timer = time.AfterFunc(sc.flushWait, func() {
-		sc.parent.mu.Lock()
-		defer sc.parent.mu.Unlock()
-		if sc.parent.closed {
-			return
+	if !sc.timer.Stop() {
+		select {
+		case <-sc.timer.C:
+		default:
 		}
-		_ = sc.flushLocked()
-	})
+	}
+	sc.timer.Reset(sc.flushWait)
 }
 
 func (sc *streamCoalesce) stopTimerLocked() {
@@ -261,22 +268,35 @@ func looksLikeSyslogDate(s string) bool {
 }
 
 func isMonthPrefix(prefix string) bool {
-	switch foldASCII(prefix) {
-	case "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec":
-		return true
+	if len(prefix) != 3 {
+		return false
+	}
+	a, b, c := asciiLower(prefix[0]), asciiLower(prefix[1]), asciiLower(prefix[2])
+	switch a {
+	case 'j':
+		return (b == 'a' && c == 'n') || (b == 'u' && (c == 'n' || c == 'l'))
+	case 'f':
+		return b == 'e' && c == 'b'
+	case 'm':
+		return (b == 'a' && c == 'r') || (b == 'a' && c == 'y')
+	case 'a':
+		return (b == 'p' && c == 'r') || (b == 'u' && c == 'g')
+	case 's':
+		return b == 'e' && c == 'p'
+	case 'o':
+		return b == 'c' && c == 't'
+	case 'n':
+		return b == 'o' && c == 'v'
+	case 'd':
+		return b == 'e' && c == 'c'
 	default:
 		return false
 	}
 }
 
-func foldASCII(s string) string {
-	b := make([]byte, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		b[i] = c
+func asciiLower(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
 	}
-	return string(b)
+	return c
 }
