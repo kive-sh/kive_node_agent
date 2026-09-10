@@ -55,32 +55,39 @@ func TestOverlappingSampleIsSkipped(t *testing.T) {
 	inner := newSlowCollector()
 	snap := New(inner)
 
-	started := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		close(started)
+		defer close(done)
 		snap.Sample()
 	}()
-	<-started
+	<-inner.entered
 
 	snap.Sample()
 
-	if inner.collects.Load() != 1 {
-		t.Fatalf("collects = %d, want 1 (second sample skipped)", inner.collects.Load())
+	if got := inner.collects.Load(); got != 1 {
+		t.Fatalf("collects = %d, want 1 (second sample skipped)", got)
 	}
 	close(inner.release)
+	<-done
 }
 
 type slowCollector struct {
 	mockCollector
+	entered chan struct{}
 	release chan struct{}
 }
 
 func newSlowCollector() *slowCollector {
-	return &slowCollector{mockCollector: *newMockCollector(), release: make(chan struct{})}
+	return &slowCollector{
+		mockCollector: *newMockCollector(),
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
 }
 
 func (m *slowCollector) Collect(ch chan<- prometheus.Metric) {
 	m.collects.Add(1)
+	close(m.entered)
 	<-m.release
 	ch <- prometheus.MustNewConstMetric(&m.up, prometheus.GaugeValue, 1)
 }
