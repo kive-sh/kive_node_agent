@@ -361,6 +361,7 @@ func TestDropFrameUnblocksLaterBlocks(t *testing.T) {
 		t.Fatalf("block = %+v", block.Lines)
 	}
 }
+
 // A header is read before its CRC can be checked, so the bounds in parseHeader
 // are the only thing standing between a torn write and a four-gigabyte
 // allocation inside a 256 MB container.

@@ -914,7 +914,7 @@ func TestWriterSkipsCorruptWALFrame(t *testing.T) {
 
 func corruptWALFrame(records uint32) []byte {
 	const (
-		blockMagic     = 0x57414c31
+		blockMagic      = 0x57414c31
 		blockHeaderSize = 24
 	)
 	raw := []byte(`{not-json`)
