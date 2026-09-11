@@ -345,7 +345,7 @@ func TestDropFrameUnblocksLaterBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, ok, err := l.PeekBlock()
+	_, _, err := l.PeekBlock()
 	if !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("first PeekBlock err = %v, want ErrCorrupt", err)
 	}
