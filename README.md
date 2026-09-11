@@ -1,140 +1,183 @@
 SPDX-License-Identifier: Apache-2.0
 
-# kive_node_agent
+# Kive Node Agent
 
-A node-level agent for kive workers. One container per worker tails allowlisted
-Docker jobs, ships logs into ClickHouse, and scrapes Coroot-compatible host and
-container resource metrics on the same `/metrics` endpoint.
+[![CI](https://github.com/kive-sh/kive_node_agent/actions/workflows/ci.yml/badge.svg)](https://github.com/kive-sh/kive_node_agent/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![GHCR](https://img.shields.io/badge/ghcr.io-kive--sh%2Fkive__node__agent-blue)](https://ghcr.io/kive-sh/kive_node_agent)
 
-- **Logs** — Docker Engine API → `kive.logs` in ClickHouse (Observe contract)
-- **Host metrics** — `node_resources_*` from worker procfs (on by default)
-- **Container metrics** — `container_resources_*` from cgroupfs (on by default)
-- **Health** — `/healthz` and `/metrics` on `--listen` (default `:8080`)
+One container per kive worker that tails allowlisted Docker jobs, ships logs into
+ClickHouse, and exposes Coroot-compatible host and container resource metrics on
+the same `/metrics` endpoint.
 
-```
-Docker containers --API--> kive_node_agent --HTTPS INSERT--> ClickHouse (kive.logs)
-        |                         |
-        +--- cgroup/procfs --------+---- Prometheus scrape (/metrics)
-```
+| Capability | What you get | Default |
+|---|---|---|
+| **Logs** | Docker Engine API → `kive.logs` in ClickHouse (Observe contract) | on |
+| **Host metrics** | `node_resources_*` from worker procfs | on (`--node-metrics`) |
+| **Container metrics** | `container_resources_*` from cgroupfs | on (`--container-metrics`) |
+| **Health** | `/healthz` and `/metrics` on `--listen` | `:8080` |
 
-## What the agent does
+```mermaid
+flowchart LR
+  subgraph sources [Worker]
+    Docker[Docker API]
+    Procfs[procfs]
+    Cgroup[cgroupfs]
+  end
 
-**Log shipping.** Tails allowlisted containers through the Docker API and inserts
-lines directly into ClickHouse with at-least-once delivery. Multiline records
-such as stack traces are joined into one `Body` before insert: a line that
-starts with a datetime or `{` begins a new record, and following lines are
-appended until the next header, end of stream, or 250ms without further output
-on that stream. The joined record is capped at `--max-line-bytes`. Disable
-joining with `--multiline=off` when a job emits timestamp-less one-liners that
-must stay separate. Enrichment reads
-`kive.bucket`, `kive.job`, and `kive.allocation` from Docker labels into native
-columns. With `--clickhouse-create-schema` (the default), the agent creates
-`kive.logs` — a typed MergeTree table sized for Observe's guided query, not the
-OTel exporter layout. Pipeline counters include
-`kive_log_errors_total{source_bucket,source_job}`. See **Delivery semantics**
-and **Metrics** for WAL, cursors, and the full series list.
+  Agent[kive_node_agent]
 
-**Host observability.** With `--node-metrics` (default), reads the worker procfs
-and emits Coroot-compatible `node_resources_*` series. Requires **`pid: host`**
-or a proc bind mount — see **Host resources** below and **Configuration**.
+  subgraph sinks [Downstream]
+    CH[(ClickHouse kive.logs)]
+    Prom[Prometheus scrape]
+  end
 
-**Container observability.** With `--container-metrics` (default), reads cgroup
-statistics for allowlisted running containers and emits Coroot-compatible
-`container_resources_*`, `container_info`, and `container_restarts_total`.
-Requires the Docker socket, **`pid: host`**, and a cgroup bind mount — see
-**Container resources** below and **Configuration**.
-
-**Operability.** Exposes pipeline, node, and container metric families on
-`/metrics`, readiness on `/healthz`, and ships as
-`ghcr.io/kive-sh/kive_node_agent` (see **Development**).
-
-## The contract with Observe
-
-Observe's guided query selects and filters these columns:
-
-```sql
-SELECT Timestamp,
-       Job AS job,
-       SourceIP AS source_ip,
-       Body
-FROM kive.logs
-WHERE lowerUTF8(SeverityText) = 'error'
-  AND Allocation = {allocation:String}
-ORDER BY Timestamp DESC
+  Docker --> Agent
+  Procfs --> Agent
+  Cgroup --> Agent
+  Agent -->|HTTPS INSERT| CH
+  Agent -->|GET /metrics| Prom
 ```
 
-So `Timestamp`, `Body`, `SeverityText`, `Job`, `Allocation`, and `SourceIP` are
-a contract, not an implementation detail. The agent sets `SeverityText` from
-explicit level markers (`[ERROR]`, JSON `"level"`, logfmt `level=error`, Log4j
-`WARN`, Python `ERROR`) and from exception records whose first line is a JVM,
-Python, or Go panic.
+## Run
 
-## Delivery semantics
+Pull the published image:
 
-Delivery is **at-least-once**.
+```sh
+docker pull ghcr.io/kive-sh/kive_node_agent:latest
+```
 
-- A line is never dropped to make room. When the write queue fills, the Docker
-  reader blocks and Docker's own log file becomes the backlog.
-- A cursor advances only after ClickHouse acknowledges the insert.
-- Duplicates are possible and acceptable. Nothing downstream deduplicates, and
-  a rare repeated line beats a gap.
-- The only intentional drops are live-traffic rate limiting and per-line
-  truncation. Both are counted, and neither applies while catching up after a
-  restart.
+Every push to `main` publishes `latest` and a commit SHA tag. Version tags
+(`v1.2.3`) also publish `1.2.3`, `1.2`, and `1`.
 
-**On-disk WAL.** While ClickHouse is unreachable, failed batches spill to a
-bounded LZ4-compressed WAL under `/data/wal` (by default). Tails keep draining
-Docker's log files instead of blocking on a full memory queue. Cursors still
-advance only after ClickHouse acknowledges a replayed batch; a WAL append is
-not an ack. With the default `--wal-max-mb=512`, the spool holds roughly 2.5–5
-GB of raw log text after compression — comfortably past aggregate Docker
-retention on a typical worker.
+### Production-shaped deploy
 
-**Remaining loss window.** Once the WAL is full (`kive_node_agent_wal_full=1`),
-behaviour falls back to the blocking queue and Docker's own log files. Lines
-are still never dropped to make room; the bound is then the smaller of the WAL
-cap times its compression ratio and each container's `max-size` × `max-file`
-retention. Alert on `wal_full`.
+Three hard requirements:
 
-## Not missing logs across restarts
+1. **Docker socket** — tail container logs through the Engine API
+2. **Host PID namespace** — `pid: host`, or bind-mount `/proc:/host/proc:ro` with `--proc-root=/host/proc`
+3. **Cgroup bind mount** — `/sys/fs/cgroup:/host/sys/fs/cgroup:ro` with `--cgroupfs-root=/host/sys/fs/cgroup`
 
-The agent persists a cursor per container name — never log bodies.
+```yaml
+services:
+  kive_node_agent:
+    image: ghcr.io/kive-sh/kive_node_agent:latest
+    network_mode: host
+    pid: host
+    restart: unless-stopped
+    init: true
+    user: "0:0"
+    stop_grace_period: 20s
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    pids_limit: 256
 
-| Situation | Behaviour |
-|---|---|
-| First sight of a container | `Tail=0`: new lines only, so a fresh agent does not ingest days of history |
-| `docker restart`, same ID | Reconnect with `Since` = last acknowledged timestamp |
-| Recreated with a new ID | Cursor is keyed by name, so the watermark survives; the new container's lines are all newer than it |
-| Agent restart | Cursors reload from `/data/cursors.json` and every tail resumes; unacked WAL blocks replay first |
-| Container stops | The tail drains to EOF before exiting, so final lines are not lost |
+    mem_limit: 256m
+    memswap_limit: 256m
+    oom_score_adj: 500
 
-Docker's `since` filter is **inclusive** — the daemon skips only lines strictly
-`Before(since)` — so resuming always re-delivers the boundary line. Each cursor
-therefore carries FNV fingerprints of the lines sharing its timestamp, and those
-exact repeats are dropped. Anything else passes through, honouring at-least-once.
+    environment:
+      GOMEMLIMIT: 204MiB
+      GOMAXPROCS: "1"
 
-`since` is sent as `<seconds>.<nanoseconds>`, which the daemon parses at full
-precision with no timezone ambiguity.
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
+      - /path/to/ca-trust.crt:/certs/ca-trust.crt:ro
+      - /path/to/clickhouse_password:/secrets/clickhouse_password:ro
+      - /path/to/data:/data:z
 
-## Memory
+    command:
+      - --clickhouse-addr=10.0.0.1:8443
+      - --listen=0.0.0.0:8080
+      - --cgroupfs-root=/host/sys/fs/cgroup
+      # - --container-allowlist='^/docker/my-job-'
 
-The ladder is cgroup limit → Go soft limit → fixed in-process caps. With a 256
-MB budget:
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+```
 
-| Control | Value |
-|---|---|
-| `mem_limit` = `memswap_limit` | 256m — no swapping around the heap limit |
-| `GOMEMLIMIT` | 204MiB (80%) |
-| `oom_score_adj` | 500 — reclaim this observer before Postgres or Vault |
-| Write queue | `--write-queue-size` rows, blocking rather than growing |
-| WAL spool | `--wal-max-mb` (default 512), LZ4-compressed under `/data/wal` |
-| Max line | 16 KiB, truncated and counted |
-| ClickHouse connections | 2, LZ4 on the wire |
+`network_mode: host` is recommended so the worker IP written to `SourceIP` is
+the address ClickHouse and Prometheus actually reach, and so
+`node_net_interface_ip` resolves correctly.
 
-Queue, rate-limit and max-tail defaults are derived from the detected cgroup
-limit, so shrinking `mem_limit` shrinks the buffers with it. If `GOMEMLIMIT` is
-not set in the environment, the agent derives one rather than letting the heap
-grow until the OOM killer fires.
+Taskstats (CPU and block I/O delay) needs `user: "0:0"`. No `privileged: true`
+is required.
+
+## Prove it
+
+**Readiness.** `GET /healthz` on `--listen` (default `0.0.0.0:8080`) returns
+`200` once Docker, the schema check, and ClickHouse are all good; `503`
+otherwise.
+
+```sh
+curl -sf http://127.0.0.1:8080/healthz && echo ok
+```
+
+**Logs in ClickHouse.**
+
+```sh
+curl -sk 'https://default:<password>@<clickhouse>:8443/' --data-binary \
+  'SELECT Timestamp, Job, Body FROM kive.logs ORDER BY Timestamp DESC LIMIT 10'
+```
+
+**Metrics scrape.**
+
+```sh
+curl -sf http://127.0.0.1:8080/metrics | head
+```
+
+## Configure
+
+Flags are primary; each has an environment fallback for compose-only deployments.
+Validation runs before anything starts, so a bad value is an immediate non-zero
+exit.
+
+| Flag | Env | Default | Notes |
+|---|---|---|---|
+| `--clickhouse-addr` | `CLICKHOUSE_ADDR` | — | required, `host:port` of the HTTPS listener |
+| `--clickhouse-database` | `CLICKHOUSE_DATABASE` | `kive` | |
+| `--clickhouse-table` | `CLICKHOUSE_TABLE` | `logs` | |
+| `--clickhouse-user` | `CLICKHOUSE_USER` | `default` | |
+| `--clickhouse-password-file` | `CLICKHOUSE_PASSWORD_FILE` | `/secrets/clickhouse_password` | file only, never a flag value, so it stays out of `docker inspect` |
+| `--clickhouse-ca-file` | `CLICKHOUSE_CA_FILE` | `/certs/ca-trust.crt` | |
+| `--clickhouse-insecure-skip-verify` | — | `false` | development only |
+| `--clickhouse-create-schema` | — | `true` | verification runs either way |
+| `--clickhouse-ttl` | — | `0` | e.g. `168h`; applied only at creation |
+| `--batch-size` / `--batch-timeout` | — | `2000` / `2s` | |
+| `--container-allowlist` | `CONTAINER_ALLOWLIST` | empty | regex against `/docker/<name>` |
+| `--max-tails`, `--write-queue-size`, `--log-per-second`, `--log-burst` | — | derived | scale with the cgroup limit |
+| `--max-line-bytes` / `--max-label-length` | — | `16384` / `512` | raising the line cap multiplies through every buffer; see **Memory** |
+| `--multiline` | `MULTILINE` | `on` | join wrapped records into one row; `off` passes each Docker line through |
+| `--client-address` | `CLIENT_ADDRESS` | detected worker IP | becomes `SourceIP` |
+| `--cursor-path` | `CURSOR_PATH` | `/data/cursors.json` | |
+| `--wal-dir` | `WAL_DIR` | `<cursor-dir>/wal` | on-disk overflow spool |
+| `--wal-max-mb` | `WAL_MAX_MB` | `512` | `0` disables the WAL |
+| `--resync-interval` | — | `60s` | heals gaps in the Docker event stream |
+| `--shutdown-timeout` | — | `15s` | |
+| `--listen` | `HTTP_LISTEN` | `0.0.0.0:8080` | `/healthz` and `/metrics` |
+| `--log-level` | `LOG_LEVEL` | `info` | |
+| `--docker-host` | `DOCKER_HOST` | `unix:///var/run/docker.sock` | |
+| `--node-metrics` | `NODE_METRICS` | `true` | expose host `node_resources_*` from procfs |
+| `--proc-root` | `PROC_ROOT` | `/proc` | procfs root; use `/host/proc` with a bind mount |
+| `--container-metrics` | `CONTAINER_METRICS` | `true` | expose `container_resources_*` for allowlisted containers |
+| `--cgroupfs-root` | `CGROUPFS_ROOT` | `/sys/fs/cgroup` | cgroupfs root; use `/host/sys/fs/cgroup` with a bind mount |
+| `--metrics-interval` | `METRICS_INTERVAL` | `5s` | background sampling interval for host and container resource metrics |
+
+Connections use the worker IP with `ServerName` unset, because kive issues
+certificates carrying IP SANs.
+
+Each limit is validated on its own, but what has to fit in the cgroup is their
+product: `--max-line-bytes` multiplies the write queue, the in-flight batch and
+every tail's line accumulator. The startup log reports the resulting ceiling as
+`worst_case_buffer_mb` and warns when it exceeds the memory budget. It is a
+ceiling rather than a forecast — real lines are a few hundred bytes, so the
+steady state is a small fraction of it — which is why the agent warns instead of
+refusing to start.
 
 ## Metrics
 
@@ -148,8 +191,6 @@ including the Go and process collectors so heap can be compared against
 ticker and served from the last snapshot, so scrapes do not run Docker or
 cgroup I/O on the request path. Freshness is controlled by
 `--metrics-interval` (default `5s`). Pipeline counters remain live.
-`/healthz` returns 200 once Docker, the schema check and ClickHouse are all
-good, and 503 otherwise.
 
 ### Agent pipeline (`kive_node_agent_*`)
 
@@ -195,9 +236,9 @@ Coroot-compatible node resource series for existing kive dashboards and alerts:
 - `node_info{hostname,kernel_version,machine_id,agent_version}` — gauge `1` on every
   scrape; unknown host fields are empty strings so dashboard joins stay stable
 
-Host metrics require the container to see the worker's `/proc`. Use **`pid:
-host`** (recommended) or bind-mount `/proc:/host/proc:ro` with
-`--proc-root=/host/proc`. Without that, the collector reports
+**Prerequisites.** Host metrics require the container to see the worker's
+`/proc`. Use **`pid: host`** (recommended) or bind-mount `/proc:/host/proc:ro`
+with `--proc-root=/host/proc`. Without that, the collector reports
 `kive_node_agent_node_metrics_up=0` and the values reflect the container
 namespace instead of the worker.
 
@@ -229,56 +270,116 @@ resource series:
 On cgroup v2 hosts, PSI counters are also emitted:
 `container_resources_{cpu,memory,io}_pressure_waiting_seconds_total{kind=some|full}`.
 
-Container metrics require **`pid: host`**, the Docker socket, and a read-only
-cgroup bind mount: `-v /sys/fs/cgroup:/host/sys/fs/cgroup:ro` with
+**Prerequisites.** Container metrics require **`pid: host`**, the Docker socket,
+and a read-only cgroup bind mount:
+`-v /sys/fs/cgroup:/host/sys/fs/cgroup:ro` with
 `--cgroupfs-root=/host/sys/fs/cgroup`. Taskstats (CPU and block I/O delay) needs
 root inside the container (`user: "0:0"`). No `privileged: true` is required.
 
 The collector auto-detects cgroup v1 vs v2 per container. Hybrid hosts prefer v1
 controller paths when present.
 
-## Configuration
+## Delivery
 
-Flags are primary; each has an environment fallback. Validation runs before
-anything starts, so a bad value is an immediate non-zero exit.
+Delivery is **at-least-once**.
 
-| Flag | Default | Notes |
-|---|---|---|
-| `--clickhouse-addr` | — | required, `host:port` of the HTTPS listener |
-| `--clickhouse-database` / `--clickhouse-table` | `kive` / `logs` | |
-| `--clickhouse-user` | `default` | |
-| `--clickhouse-password-file` | `/secrets/clickhouse_password` | file only, never a flag value, so it stays out of `docker inspect` |
-| `--clickhouse-ca-file` | `/certs/ca-trust.crt` | |
-| `--clickhouse-insecure-skip-verify` | `false` | development only |
-| `--clickhouse-create-schema` | `true` | verification runs either way |
-| `--clickhouse-ttl` | `0` | e.g. `168h`; applied only at creation |
-| `--batch-size` / `--batch-timeout` | `2000` / `2s` | |
-| `--container-allowlist` | empty | regex against `/docker/<name>` |
-| `--max-tails`, `--write-queue-size`, `--log-per-second`, `--log-burst` | derived | scale with the cgroup limit |
-| `--max-line-bytes` / `--max-label-length` | `16384` / `512` | raising the line cap multiplies through every buffer; see below |
-| `--multiline` | `on` | join wrapped records into one row; `off` passes each Docker line through |
-| `--client-address` | detected worker IP | becomes `SourceIP` |
-| `--cursor-path` | `/data/cursors.json` | |
-| `--wal-dir` | `<cursor-dir>/wal` | on-disk overflow spool |
-| `--wal-max-mb` | `512` | `0` disables the WAL |
-| `--resync-interval` | `60s` | heals gaps in the Docker event stream |
-| `--shutdown-timeout` | `15s` | |
-| `--node-metrics` | `true` | expose host `node_resources_*` from procfs |
-| `--proc-root` | `/proc` | procfs root; use `/host/proc` with a bind mount |
-| `--container-metrics` | `true` | expose `container_resources_*` for allowlisted containers |
-| `--cgroupfs-root` | `/sys/fs/cgroup` | cgroupfs root; use `/host/sys/fs/cgroup` with a bind mount |
-| `--metrics-interval` | `5s` | background sampling interval for host and container resource metrics |
+- A line is never dropped to make room. When the write queue fills, the Docker
+  reader blocks and Docker's own log file becomes the backlog.
+- A cursor advances only after ClickHouse acknowledges the insert.
+- Duplicates are possible and acceptable. Nothing downstream deduplicates, and
+  a rare repeated line beats a gap.
+- The only intentional drops are live-traffic rate limiting and per-line
+  truncation. Both are counted, and neither applies while catching up after a
+  restart.
 
-Connections use the worker IP with `ServerName` unset, because kive issues
-certificates carrying IP SANs.
+**On-disk WAL.** While ClickHouse is unreachable, failed batches spill to a
+bounded LZ4-compressed WAL under `/data/wal` (by default). Tails keep draining
+Docker's log files instead of blocking on a full memory queue. Cursors still
+advance only after ClickHouse acknowledges a replayed batch; a WAL append is
+not an ack. With the default `--wal-max-mb=512`, the spool holds roughly 2.5–5
+GB of raw log text after compression — comfortably past aggregate Docker
+retention on a typical worker.
 
-Each limit is validated on its own, but what has to fit in the cgroup is their
-product: `--max-line-bytes` multiplies the write queue, the in-flight batch and
-every tail's line accumulator. The startup log reports the resulting ceiling as
-`worst_case_buffer_mb` and warns when it exceeds the memory budget. It is a
-ceiling rather than a forecast — real lines are a few hundred bytes, so the
-steady state is a small fraction of it — which is why the agent warns instead of
-refusing to start.
+**Remaining loss window.** Once the WAL is full (`kive_node_agent_wal_full=1`),
+behaviour falls back to the blocking queue and Docker's own log files. Lines
+are still never dropped to make room; the bound is then the smaller of the WAL
+cap times its compression ratio and each container's `max-size` × `max-file`
+retention. Alert on `wal_full`.
+
+### Restarts and cursors
+
+The agent persists a cursor per container name — never log bodies.
+
+| Situation | Behaviour |
+|---|---|
+| First sight of a container | `Tail=0`: new lines only, so a fresh agent does not ingest days of history |
+| `docker restart`, same ID | Reconnect with `Since` = last acknowledged timestamp |
+| Recreated with a new ID | Cursor is keyed by name, so the watermark survives; the new container's lines are all newer than it |
+| Agent restart | Cursors reload from `/data/cursors.json` and every tail resumes; unacked WAL blocks replay first |
+| Container stops | The tail drains to EOF before exiting, so final lines are not lost |
+
+Docker's `since` filter is **inclusive** — the daemon skips only lines strictly
+`Before(since)` — so resuming always re-delivers the boundary line. Each cursor
+therefore carries FNV fingerprints of the lines sharing its timestamp, and those
+exact repeats are dropped. Anything else passes through, honouring at-least-once.
+
+`since` is sent as `<seconds>.<nanoseconds>`, which the daemon parses at full
+precision with no timezone ambiguity.
+
+### Multiline joining
+
+Multiline records such as stack traces are joined into one `Body` before insert:
+a line that starts with a datetime or `{` begins a new record, and following
+lines are appended until the next header, end of stream, or 250ms without
+further output on that stream. The joined record is capped at `--max-line-bytes`.
+Disable joining with `--multiline=off` when a job emits timestamp-less one-liners
+that must stay separate.
+
+Enrichment reads `kive.bucket`, `kive.job`, and `kive.allocation` from Docker
+labels into native columns. With `--clickhouse-create-schema` (the default), the
+agent creates `kive.logs` — a typed MergeTree table sized for Observe's guided
+query, not the OTel exporter layout.
+
+## Memory
+
+The ladder is cgroup limit → Go soft limit → fixed in-process caps. With a 256
+MB budget:
+
+| Control | Value |
+|---|---|
+| `mem_limit` = `memswap_limit` | 256m — no swapping around the heap limit |
+| `GOMEMLIMIT` | 204MiB (80%) |
+| `oom_score_adj` | 500 — reclaim this observer before Postgres or Vault |
+| Write queue | `--write-queue-size` rows, blocking rather than growing |
+| WAL spool | `--wal-max-mb` (default 512), LZ4-compressed under `/data/wal` |
+| Max line | 16 KiB, truncated and counted |
+| ClickHouse connections | 2, LZ4 on the wire |
+
+Queue, rate-limit and max-tail defaults are derived from the detected cgroup
+limit, so shrinking `mem_limit` shrinks the buffers with it. If `GOMEMLIMIT` is
+not set in the environment, the agent derives one rather than letting the heap
+grow until the OOM killer fires.
+
+## Observe contract
+
+Observe's guided query selects and filters these columns:
+
+```sql
+SELECT Timestamp,
+       Job AS job,
+       SourceIP AS source_ip,
+       Body
+FROM kive.logs
+WHERE lowerUTF8(SeverityText) = 'error'
+  AND Allocation = {allocation:String}
+ORDER BY Timestamp DESC
+```
+
+So `Timestamp`, `Body`, `SeverityText`, `Job`, `Allocation`, and `SourceIP` are
+a contract, not an implementation detail. The agent sets `SeverityText` from
+explicit level markers (`[ERROR]`, JSON `"level"`, logfmt `level=error`, Log4j
+`WARN`, Python `ERROR`) and from exception records whose first line is a JVM,
+Python, or Go panic.
 
 ## Log drivers
 
@@ -290,16 +391,7 @@ Drivers that cannot be read back — `none`, `syslog`, `fluentd`, `gelf` — are
 detected from the daemon's error, logged once, and remembered, so resync does
 not retry them forever. They are counted in `containers_unsupported`.
 
-## Development
-
-Published container images live on GitHub Container Registry:
-
-```sh
-docker pull ghcr.io/kive-sh/kive_node_agent:latest
-```
-
-Every push to `main` publishes `latest` and a commit SHA tag. Version tags
-(`v1.2.3`) also publish `1.2.3`, `1.2`, and `1`.
+## Develop
 
 ```sh
 make vet test lint     # unit tests, fake Docker daemon, in-process end to end
@@ -323,6 +415,7 @@ DNS, build the image separately first:
 docker build --network=host -t kive-node-agent:test .
 make test-up
 ```
+
 Query recent rows with:
 
 ```sh
