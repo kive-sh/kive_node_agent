@@ -92,6 +92,10 @@ const (
 // ErrFull is returned when appending would exceed the configured byte cap.
 var ErrFull = errors.New("wal: capacity exceeded")
 
+// ErrCorrupt is returned when a frame has a valid header and CRC but its payload
+// cannot be decoded. The caller must DropFrame before peeking again.
+var ErrCorrupt = errors.New("wal: corrupt frame")
+
 // Block is one self-contained batch of log lines with a per-block container
 // dictionary.
 type Block struct {
@@ -374,7 +378,17 @@ func (l *Log) PeekBlock() (Block, bool, error) {
 		if err == nil {
 			block, records, err := l.decodeBlockLocked(frame)
 			if err != nil {
-				return Block{}, false, err
+				// Open-time recovery already rejects torn frames and CRC
+				// mismatches. A valid frame whose payload fails to decode would
+				// otherwise be peeked forever and block the whole spool.
+				l.pendingFrame = len(frame)
+				l.pendingRecords = records
+				if l.pendingRecords == 0 {
+					if h, ok := parseHeader(frame); ok {
+						l.pendingRecords = int(h.records)
+					}
+				}
+				return Block{}, false, ErrCorrupt
 			}
 			l.pendingFrame = len(frame)
 			l.pendingRecords = records
@@ -427,6 +441,22 @@ func (l *Log) skipExhaustedSegmentLocked() (bool, error) {
 	return false, nil
 }
 
+// DropFrame skips the frame last returned by PeekBlock with ErrCorrupt.
+//
+// The unacknowledged log lines in that frame are lost. The pointer always
+// advances, for the same reason AckBlock does.
+func (l *Log) DropFrame() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.pendingFrame == 0 {
+		return errors.New("wal: no frame to drop")
+	}
+
+	l.discarded += int64(l.pendingFrame)
+	return l.consumePendingLocked()
+}
+
 // AckBlock consumes the block last returned by PeekBlock.
 //
 // The pointer always advances, even when persisting it or deleting a drained
@@ -441,6 +471,10 @@ func (l *Log) AckBlock() error {
 		return errors.New("wal: no block to ack")
 	}
 
+	return l.consumePendingLocked()
+}
+
+func (l *Log) consumePendingLocked() error {
 	l.ackOffset += int64(l.pendingFrame)
 	l.liveBytes -= int64(l.pendingFrame)
 	l.recordCount -= l.pendingRecords

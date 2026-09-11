@@ -108,6 +108,7 @@ type Config struct {
 // releases. A driver.Conn satisfies it.
 type Conn interface {
 	PrepareBatch(ctx context.Context, query string, opts ...driver.PrepareBatchOption) (driver.Batch, error)
+	Ping(ctx context.Context) error
 }
 
 // Writer implements dockerlogs.Sink.
@@ -324,6 +325,7 @@ func (w *Writer) Run(ctx context.Context) error {
 			if closed {
 				return nil
 			}
+			w.pingClickHouse(ctx)
 			continue
 		}
 
@@ -351,10 +353,20 @@ func (w *Writer) replayOne(ctx context.Context) (bool, error) {
 	}
 
 	block, ok, err := w.wal.PeekBlock()
+	if errors.Is(err, wal.ErrCorrupt) {
+		w.log.Warn("wal frame corrupt, skipping", "error", err)
+		w.m.WalErrors.Inc()
+		if dropErr := w.wal.DropFrame(); dropErr != nil {
+			w.log.Error("wal drop failed", "error", dropErr)
+			w.m.WalErrors.Inc()
+		}
+		w.updateWalMetrics()
+		return true, nil
+	}
 	if err != nil {
 		w.log.Error("wal peek failed", "error", err)
 		w.m.WalErrors.Inc()
-		return false, nil
+		return true, err
 	}
 	if !ok {
 		return false, nil
@@ -652,6 +664,21 @@ func (w *Writer) updateWalMetrics() {
 	} else {
 		w.m.WalFull.Set(0)
 	}
+}
+
+// pingClickHouse probes reachability while the queue is idle. It keeps
+// clickhouse_up honest on quiet workers without failing readiness on a
+// retryable outage.
+func (w *Writer) pingClickHouse(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, w.cfg.Timeout)
+	defer cancel()
+
+	if err := w.conn.Ping(ctx); err != nil {
+		w.m.ClickHouseUp.Set(0)
+		w.m.WriteStalled.Set(time.Since(time.Unix(0, w.lastSuccess.Load())).Seconds())
+		return
+	}
+	w.m.ClickHouseUp.Set(1)
 }
 
 func (w *Writer) insert(ctx context.Context, batch []Row) error {

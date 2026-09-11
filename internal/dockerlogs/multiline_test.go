@@ -5,7 +5,9 @@ package dockerlogs
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -30,7 +32,7 @@ func collectMultiline(t *testing.T, cfg multilineConfig, lines []struct {
 		enabled:   cfg.enabled,
 		maxBytes:  cfg.maxBytes,
 		flushWait: cfg.flushWait,
-		deliver: func(stream string, ts time.Time, body string, truncated bool) error {
+		deliver: func(_ context.Context, stream string, ts time.Time, body string, truncated bool) error {
 			out = append(out, delivered{stream, ts, body, truncated})
 			return nil
 		},
@@ -133,7 +135,7 @@ func TestMultilineGoPanicAfterHeader(t *testing.T) {
 		enabled:   true,
 		maxBytes:  16384,
 		flushWait: 20 * time.Millisecond,
-		deliver: func(stream string, ts time.Time, body string, truncated bool) error {
+		deliver: func(_ context.Context, stream string, ts time.Time, body string, truncated bool) error {
 			out = append(out, delivered{stream, ts, body, truncated})
 			return nil
 		},
@@ -253,7 +255,7 @@ func TestMultilineTimeoutFlushesHeader(t *testing.T) {
 		enabled:   true,
 		maxBytes:  16384,
 		flushWait: 20 * time.Millisecond,
-		deliver: func(stream string, ts time.Time, body string, truncated bool) error {
+		deliver: func(_ context.Context, stream string, ts time.Time, body string, truncated bool) error {
 			out = append(out, delivered{stream, ts, body, truncated})
 			return nil
 		},
@@ -287,7 +289,7 @@ func TestMultilineFlushOnClose(t *testing.T) {
 	s := newMultilineSession(multilineConfig{
 		enabled:  true,
 		maxBytes: 16384,
-		deliver: func(stream string, ts time.Time, body string, truncated bool) error {
+		deliver: func(_ context.Context, stream string, ts time.Time, body string, truncated bool) error {
 			out = append(out, delivered{stream, ts, body, truncated})
 			return nil
 		},
@@ -304,6 +306,46 @@ func TestMultilineFlushOnClose(t *testing.T) {
 	}
 	if len(out) != 1 {
 		t.Fatalf("delivered %d events, want 1 on close flush", len(out))
+	}
+}
+
+func TestMultilineIdleFlushRetriesAfterDeliverFailure(t *testing.T) {
+	ts := time.Unix(0, 0).UTC()
+	var (
+		out    []delivered
+		fail   int
+		failMu sync.Mutex
+	)
+	s := newMultilineSession(multilineConfig{
+		enabled:   true,
+		maxBytes:  16384,
+		flushWait: 20 * time.Millisecond,
+		deliver: func(_ context.Context, stream string, ts time.Time, body string, truncated bool) error {
+			failMu.Lock()
+			defer failMu.Unlock()
+			if fail == 0 {
+				fail++
+				return errors.New("queue full")
+			}
+			out = append(out, delivered{stream, ts, body, truncated})
+			return nil
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := s.add(ctx, StreamStdout, ts, "2026-09-08 10:00:00 INFO lone header", false); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	if err := s.close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 1 {
+		t.Fatalf("delivered %d events, want 1 after close retry; %#v", len(out), out)
+	}
+	if out[0].body != "2026-09-08 10:00:00 INFO lone header" {
+		t.Errorf("body = %q", out[0].body)
 	}
 }
 

@@ -16,7 +16,7 @@ type multilineConfig struct {
 	enabled   bool
 	maxBytes  int
 	flushWait time.Duration
-	deliver   func(stream string, ts time.Time, body string, truncated bool) error
+	deliver   func(ctx context.Context, stream string, ts time.Time, body string, truncated bool) error
 }
 
 // multilineSession joins continuation lines into one logical record before
@@ -25,7 +25,8 @@ type multilineSession struct {
 	mu       sync.Mutex
 	enabled  bool
 	maxBytes int
-	deliver  func(stream string, ts time.Time, body string, truncated bool) error
+	deliver  func(ctx context.Context, stream string, ts time.Time, body string, truncated bool) error
+	ctx      context.Context
 
 	stdout streamCoalesce
 	stderr streamCoalesce
@@ -67,9 +68,9 @@ func newMultilineSession(cfg multilineConfig) *multilineSession {
 	return s
 }
 
-func (s *multilineSession) add(_ context.Context, stream string, ts time.Time, body string, truncated bool) error {
+func (s *multilineSession) add(ctx context.Context, stream string, ts time.Time, body string, truncated bool) error {
 	if !s.enabled {
-		return s.deliver(stream, ts, body, truncated)
+		return s.deliver(ctx, stream, ts, body, truncated)
 	}
 
 	s.mu.Lock()
@@ -77,10 +78,11 @@ func (s *multilineSession) add(_ context.Context, stream string, ts time.Time, b
 	if s.closed {
 		return nil
 	}
+	s.ctx = ctx
 
 	sc := s.stream(stream)
 	if looksLikeRecordStart(body) {
-		if err := sc.flushLocked(); err != nil {
+		if err := sc.flushLocked(ctx); err != nil {
 			return err
 		}
 		sc.startLocked(ts, body, truncated)
@@ -105,11 +107,16 @@ func (s *multilineSession) close() error {
 	}
 	s.closed = true
 
+	flushCtx := context.Background()
+	if s.ctx != nil {
+		flushCtx = context.WithoutCancel(s.ctx)
+	}
+
 	var err error
-	if e := s.stdout.flushLocked(); e != nil {
+	if e := s.stdout.flushLocked(flushCtx); e != nil {
 		err = e
 	}
-	if e := s.stderr.flushLocked(); e != nil && err == nil {
+	if e := s.stderr.flushLocked(flushCtx); e != nil && err == nil {
 		err = e
 	}
 	return err
@@ -162,7 +169,7 @@ func (sc *streamCoalesce) appendLocked(body string, truncated bool) {
 	sc.truncated = true
 }
 
-func (sc *streamCoalesce) flushLocked() error {
+func (sc *streamCoalesce) flushLocked(ctx context.Context) error {
 	if !sc.pending {
 		return nil
 	}
@@ -172,11 +179,15 @@ func (sc *streamCoalesce) flushLocked() error {
 	ts := sc.ts
 	truncated := sc.truncated
 
+	if err := sc.parent.deliver(ctx, sc.streamName, ts, body, truncated); err != nil {
+		sc.resetTimerLocked()
+		return err
+	}
+
 	sc.pending = false
 	sc.body.Reset()
 	sc.truncated = false
-
-	return sc.parent.deliver(sc.streamName, ts, body, truncated)
+	return nil
 }
 
 func (sc *streamCoalesce) resetTimerLocked() {
@@ -187,7 +198,11 @@ func (sc *streamCoalesce) resetTimerLocked() {
 			if sc.parent.closed {
 				return
 			}
-			_ = sc.flushLocked()
+			flushCtx := sc.parent.ctx
+			if flushCtx == nil {
+				flushCtx = context.Background()
+			}
+			_ = sc.flushLocked(flushCtx)
 		})
 		return
 	}

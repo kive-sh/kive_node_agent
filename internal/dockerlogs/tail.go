@@ -156,7 +156,7 @@ func (t *tail) consume(ctx context.Context, stream io.ReadCloser, resumeTS time.
 	ml := newMultilineSession(multilineConfig{
 		enabled:  t.cfg.Multiline,
 		maxBytes: t.cfg.MaxLineBytes,
-		deliver: func(streamName string, ts time.Time, body string, truncated bool) error {
+		deliver: func(ctx context.Context, streamName string, ts time.Time, body string, truncated bool) error {
 			if truncated {
 				t.m.LinesTruncated.Inc()
 				body += truncationMarker

@@ -111,8 +111,12 @@ is required.
 ## Prove it
 
 **Readiness.** `GET /healthz` on `--listen` (default `0.0.0.0:8080`) returns
-`200` once Docker, the schema check, and ClickHouse are all good; `503`
-otherwise.
+`200` once startup has finished and neither Docker nor ClickHouse is in a
+fatal error state (bad credentials, unknown table, and the like). A retryable
+ClickHouse outage does **not** fail readiness; alert on
+`kive_node_agent_clickhouse_up`, `kive_node_agent_write_stalled_seconds`, and
+`kive_node_agent_wal_full` instead. Returns `503` while starting or when a
+check fails.
 
 ```sh
 curl -sf http://127.0.0.1:8080/healthz && echo ok

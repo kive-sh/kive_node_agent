@@ -6,6 +6,7 @@ package wal
 import (
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -300,6 +301,66 @@ func TestCRCMismatchRejected(t *testing.T) {
 	}
 }
 
+// A frame Open accepted at recovery time can still fail to decode if its payload
+// is not valid JSON. PeekBlock must surface ErrCorrupt so the run loop can drop
+// it instead of peeking forever.
+func TestCorruptFrameReturnsErrCorrupt(t *testing.T) {
+	l, _ := openTestLog(t, 1<<20)
+	defer func() { _ = l.Close() }()
+
+	frame := corruptTestFrame(1)
+	if err := appendCorruptTestFrame(l, frame); err != nil {
+		t.Fatal(err)
+	}
+
+	_, ok, err := l.PeekBlock()
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("PeekBlock err = %v, want ErrCorrupt (ok=%v)", err, ok)
+	}
+	if ok {
+		t.Fatal("PeekBlock should not return a block for a corrupt frame")
+	}
+
+	if err := l.DropFrame(); err != nil {
+		t.Fatal(err)
+	}
+	if l.Records() != 0 {
+		t.Fatalf("records = %d after drop, want 0", l.Records())
+	}
+	if l.Discarded() <= 0 {
+		t.Fatal("Discarded should count the dropped frame")
+	}
+}
+
+// The block after a corrupt head frame must still be replayable.
+func TestDropFrameUnblocksLaterBlocks(t *testing.T) {
+	l, _ := openTestLog(t, 1<<20)
+	defer func() { _ = l.Close() }()
+
+	if err := appendCorruptTestFrame(l, corruptTestFrame(1)); err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Now()
+	if err := l.Append(Block{Lines: []dockerlogs.Line{testLine("svc", "after corrupt", ts)}}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, ok, err := l.PeekBlock()
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("first PeekBlock err = %v, want ErrCorrupt", err)
+	}
+	if err := l.DropFrame(); err != nil {
+		t.Fatal(err)
+	}
+
+	block, ok, err := l.PeekBlock()
+	if err != nil || !ok {
+		t.Fatalf("second PeekBlock = %v, %v", ok, err)
+	}
+	if len(block.Lines) != 1 || block.Lines[0].Body != "after corrupt" {
+		t.Fatalf("block = %+v", block.Lines)
+	}
+}
 // A header is read before its CRC can be checked, so the bounds in parseHeader
 // are the only thing standing between a torn write and a four-gigabyte
 // allocation inside a 256 MB container.
@@ -745,4 +806,33 @@ func TestCapCountsTheUndeletedAckedPrefix(t *testing.T) {
 	if onDisk > 2048+l.segmentSize {
 		t.Fatalf("wal occupies %d bytes against a 2048-byte cap", onDisk)
 	}
+}
+
+func corruptTestFrame(records uint32) []byte {
+	raw := []byte(`{not-json`)
+	stored := raw
+	frame := make([]byte, blockHeaderSize+len(stored))
+	binary.BigEndian.PutUint32(frame[0:4], blockMagic)
+	binary.BigEndian.PutUint32(frame[4:8], uint32(len(raw)))
+	binary.BigEndian.PutUint32(frame[8:12], uint32(len(stored)))
+	binary.BigEndian.PutUint32(frame[12:16], crc32.ChecksumIEEE(stored))
+	binary.BigEndian.PutUint32(frame[16:20], records)
+	binary.BigEndian.PutUint32(frame[20:24], 0)
+	copy(frame[blockHeaderSize:], stored)
+	return frame
+}
+
+func appendCorruptTestFrame(l *Log, frame []byte) error {
+	h, ok := parseHeader(frame)
+	if !ok {
+		return errors.New("invalid test frame")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.appendFrameLocked(frame); err != nil {
+		return err
+	}
+	l.liveBytes += int64(len(frame))
+	l.recordCount += int(h.records)
+	return nil
 }

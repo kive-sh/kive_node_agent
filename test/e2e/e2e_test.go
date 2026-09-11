@@ -73,6 +73,15 @@ func (c *fakeClickHouse) PrepareBatch(_ context.Context, _ string, _ ...driver.P
 	return &fakeBatch{ch: c}, nil
 }
 
+func (c *fakeClickHouse) Ping(_ context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.down {
+		return c.reason
+	}
+	return nil
+}
+
 func (c *fakeClickHouse) setDown(down bool, reason error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -5,9 +5,12 @@ package chwriter
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -75,6 +78,16 @@ type fakeConn struct {
 
 func (c *fakeConn) PrepareBatch(_ context.Context, _ string, _ ...driver.PrepareBatchOption) (driver.Batch, error) {
 	return &fakeBatch{conn: c}, nil
+}
+
+func (c *fakeConn) Ping(_ context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failures > 0 {
+		c.failures--
+		return c.failWith
+	}
+	return nil
 }
 
 func (c *fakeConn) delivered() [][]any {
@@ -613,6 +626,17 @@ func TestFatalErrorTripsReadinessButKeepsRetrying(t *testing.T) {
 	}
 }
 
+func TestIdlePingUpdatesClickHouseUp(t *testing.T) {
+	h := newHarness(t, Config{BatchSize: 1000, BatchTimeout: 20 * time.Millisecond})
+	h.conn.setFailures(1_000_000, errors.New("connection refused"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = h.writer.Run(ctx) }()
+
+	waitFor(t, func() bool { return testutil.ToFloat64(h.m.ClickHouseUp) == 0 })
+}
+
 func TestStalledSecondsRisesWhileFailing(t *testing.T) {
 	h := newHarness(t, Config{BatchSize: 1, BatchTimeout: 10 * time.Millisecond})
 	h.conn.setFailures(1_000_000, errors.New("connection refused"))
@@ -828,10 +852,84 @@ func TestReplayUsesStoredLabelsForGoneContainer(t *testing.T) {
 	}
 }
 
-// The drain path used to hand a row back to the queue it is the only consumer
-// of. A producer blocked on the full queue could take the freed slot first,
-// leaving the consumer blocked on a send with nothing left to drain it: the
-// whole pipeline stopped, with no context able to unwedge it.
+func TestWriterSkipsCorruptWALFrame(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "wal")
+	spool, err := wal.Open(wal.Options{Dir: dir, MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Now()
+	if err := spool.Append(wal.Block{Lines: []dockerlogs.Line{testLine("svc", "good line", ts)}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = spool.Close()
+
+	segPath := filepath.Join(dir, "00000001.wal")
+	data, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(segPath, append(corruptWALFrame(1), data...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		QueueSize:    4,
+		BatchSize:    1,
+		BatchTimeout: 10 * time.Millisecond,
+		RetryMin:     time.Millisecond,
+		RetryMax:     10 * time.Millisecond,
+		Timeout:      time.Second,
+		Table:        "`kive`.`logs`",
+		Enrich:       enrich.Options{HostName: "worker-1", ClientAddress: "10.0.0.8", MaxValueLength: 512},
+	}
+	cursors, err := cursor.Open(cursor.Options{Path: filepath.Join(t.TempDir(), "cursors.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spool, err = wal.Open(wal.Options{Dir: dir, MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := &fakeConn{}
+	m := metrics.New()
+	w := New(conn, cfg, cursors, spool, m, discardLogger())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { _ = w.Run(ctx) }()
+	waitFor(t, func() bool { return len(conn.delivered()) == 1 })
+	cancel()
+	w.Close()
+	if err := w.Wait(context.Background()); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+
+	if got := conn.delivered()[0][10]; got != "good line" {
+		t.Fatalf("Body = %v, want good line after skipping corrupt frame", got)
+	}
+	if got := testutil.ToFloat64(m.WalErrors); got == 0 {
+		t.Fatal("wal_errors_total should increment when a corrupt frame is skipped")
+	}
+}
+
+func corruptWALFrame(records uint32) []byte {
+	const (
+		blockMagic     = 0x57414c31
+		blockHeaderSize = 24
+	)
+	raw := []byte(`{not-json`)
+	stored := raw
+	frame := make([]byte, blockHeaderSize+len(stored))
+	binary.BigEndian.PutUint32(frame[0:4], blockMagic)
+	binary.BigEndian.PutUint32(frame[4:8], uint32(len(raw)))
+	binary.BigEndian.PutUint32(frame[8:12], uint32(len(stored)))
+	binary.BigEndian.PutUint32(frame[12:16], crc32.ChecksumIEEE(stored))
+	binary.BigEndian.PutUint32(frame[16:20], records)
+	binary.BigEndian.PutUint32(frame[20:24], 0)
+	copy(frame[blockHeaderSize:], stored)
+	return frame
+}
+
 func TestFullQueueAndFullWALDoNotDeadlock(t *testing.T) {
 	h := newHarnessWithWAL(t, Config{QueueSize: 2, BatchSize: 1, BatchTimeout: 5 * time.Millisecond}, 512)
 	h.conn.setFailures(1_000_000, errors.New("connection refused"))
