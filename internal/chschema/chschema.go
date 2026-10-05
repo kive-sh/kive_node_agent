@@ -30,6 +30,8 @@ type Config struct {
 	Password string
 
 	CAFile             string
+	CertFile           string
+	KeyFile            string
 	InsecureSkipVerify bool
 
 	Timeout      time.Duration
@@ -108,26 +110,35 @@ func buildOptions(cfg Config) (*clickhouse.Options, error) {
 }
 
 func buildTLS(cfg Config) (*tls.Config, error) {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if cfg.InsecureSkipVerify {
-		return &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, nil
+		tlsCfg.InsecureSkipVerify = true
+	} else {
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if cfg.CAFile != "" {
+			pem, err := os.ReadFile(cfg.CAFile)
+			if err != nil {
+				return nil, fmt.Errorf("clickhouse: read CA %s: %w", cfg.CAFile, err)
+			}
+			if !pool.AppendCertsFromPEM(pem) {
+				return nil, fmt.Errorf("clickhouse: CA %s contains no usable certificate", cfg.CAFile)
+			}
+		}
+		tlsCfg.RootCAs = pool
 	}
-
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
-	if cfg.CAFile != "" {
-		pem, err := os.ReadFile(cfg.CAFile)
+	if cfg.CertFile != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("clickhouse: read CA %s: %w", cfg.CAFile, err)
+			return nil, fmt.Errorf("clickhouse: load client cert %s: %w", cfg.CertFile, err)
 		}
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("clickhouse: CA %s contains no usable certificate", cfg.CAFile)
-		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
 	// ServerName is intentionally left unset. kive issues certificates with IP
 	// SANs and the agent connects by worker IP, so Go verifies against the IP.
-	return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, nil
+	return tlsCfg, nil
 }
 
 // Ensure creates the database and table when asked, then verifies that the

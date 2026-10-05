@@ -146,7 +146,9 @@ exit.
 | `--clickhouse-addr` | `CLICKHOUSE_ADDR` | — | required, `host:port` of the HTTPS listener |
 | `--clickhouse-database` | `CLICKHOUSE_DATABASE` | `kive` | |
 | `--clickhouse-table` | `CLICKHOUSE_TABLE` | `logs` | |
-| `--clickhouse-user` | `CLICKHOUSE_USER` | `default` | |
+| `--clickhouse-user` | `CLICKHOUSE_USER` | `default` | job template uses `kive_agent` |
+| `--clickhouse-cert-file` | `CLICKHOUSE_CERT_FILE` | empty | optional mTLS client cert |
+| `--clickhouse-key-file` | `CLICKHOUSE_KEY_FILE` | empty | optional mTLS client key |
 | `--clickhouse-password-file` | `CLICKHOUSE_PASSWORD_FILE` | `/secrets/clickhouse_password` | file only, never a flag value, so it stays out of `docker inspect` |
 | `--clickhouse-ca-file` | `CLICKHOUSE_CA_FILE` | `/certs/ca-trust.crt` | |
 | `--clickhouse-insecure-skip-verify` | — | `false` | development only |

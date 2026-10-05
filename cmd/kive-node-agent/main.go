@@ -216,6 +216,8 @@ func run(args []string) error {
 		User:               cfg.User,
 		Password:           password,
 		CAFile:             cfg.CAFile,
+		CertFile:           cfg.CertFile,
+		KeyFile:            cfg.KeyFile,
 		InsecureSkipVerify: cfg.InsecureSkipVerify,
 		Timeout:            cfg.CHTimeout,
 		CreateSchema:       cfg.CreateSchema,

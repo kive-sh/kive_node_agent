@@ -28,6 +28,8 @@ type Config struct {
 	User               string
 	PasswordFile       string
 	CAFile             string
+	CertFile           string
+	KeyFile            string
 	InsecureSkipVerify bool
 	CreateSchema       bool
 	TTL                time.Duration
@@ -104,6 +106,8 @@ func Parse(args []string) (*Config, error) {
 		user         = fs.String("clickhouse-user", "default", "ClickHouse user")
 		passwordFile = fs.String("clickhouse-password-file", "/secrets/clickhouse_password", "File holding the ClickHouse password")
 		caFile       = fs.String("clickhouse-ca-file", "/certs/ca-trust.crt", "CA bundle used to verify the ClickHouse certificate")
+		certFile     = fs.String("clickhouse-cert-file", "", "Client certificate for ClickHouse mTLS (optional)")
+		keyFile      = fs.String("clickhouse-key-file", "", "Client key for ClickHouse mTLS (optional)")
 		insecure     = fs.Bool("clickhouse-insecure-skip-verify", false, "Skip TLS verification (development only)")
 		createSchema = fs.Bool("clickhouse-create-schema", true, "Run CREATE DATABASE/TABLE IF NOT EXISTS at startup")
 		ttl          = fs.Duration("clickhouse-ttl", 0, "Table TTL applied at creation, e.g. 168h (0 disables)")
@@ -154,6 +158,8 @@ func Parse(args []string) (*Config, error) {
 		"clickhouse-user":          "CLICKHOUSE_USER",
 		"clickhouse-password-file": "CLICKHOUSE_PASSWORD_FILE",
 		"clickhouse-ca-file":       "CLICKHOUSE_CA_FILE",
+		"clickhouse-cert-file":     "CLICKHOUSE_CERT_FILE",
+		"clickhouse-key-file":      "CLICKHOUSE_KEY_FILE",
 		"container-allowlist":      "CONTAINER_ALLOWLIST",
 		"docker-host":              "DOCKER_HOST",
 		"cursor-path":              "CURSOR_PATH",
@@ -183,6 +189,8 @@ func Parse(args []string) (*Config, error) {
 		User:                strings.TrimSpace(*user),
 		PasswordFile:        *passwordFile,
 		CAFile:              *caFile,
+		CertFile:            strings.TrimSpace(*certFile),
+		KeyFile:             strings.TrimSpace(*keyFile),
 		InsecureSkipVerify:  *insecure,
 		CreateSchema:        *createSchema,
 		TTL:                 *ttl,
@@ -306,6 +314,17 @@ func (c *Config) finalize() error {
 	if !c.InsecureSkipVerify && c.CAFile != "" {
 		if _, err := os.Stat(c.CAFile); err != nil {
 			return fmt.Errorf("--clickhouse-ca-file %s is not readable: %w", c.CAFile, err)
+		}
+	}
+	if (c.CertFile == "") != (c.KeyFile == "") {
+		return errors.New("--clickhouse-cert-file and --clickhouse-key-file must be set together")
+	}
+	if c.CertFile != "" {
+		if _, err := os.Stat(c.CertFile); err != nil {
+			return fmt.Errorf("--clickhouse-cert-file %s is not readable: %w", c.CertFile, err)
+		}
+		if _, err := os.Stat(c.KeyFile); err != nil {
+			return fmt.Errorf("--clickhouse-key-file %s is not readable: %w", c.KeyFile, err)
 		}
 	}
 	if _, err := os.Stat(c.PasswordFile); err != nil {

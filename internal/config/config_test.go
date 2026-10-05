@@ -52,6 +52,9 @@ func TestParseDefaults(t *testing.T) {
 	if !cfg.CreateSchema {
 		t.Error("schema creation should default on")
 	}
+	if cfg.User != "default" {
+		t.Errorf("user = %q, want default", cfg.User)
+	}
 	if cfg.InsecureSkipVerify {
 		t.Error("TLS verification must be on by default")
 	}
@@ -72,6 +75,18 @@ func TestParseDefaults(t *testing.T) {
 	}
 	if !cfg.Multiline {
 		t.Error("multiline should default on")
+	}
+}
+
+func TestClickHouseClientCertAndKeyMustBePaired(t *testing.T) {
+	dir := t.TempDir()
+	cert := filepath.Join(dir, "client.crt")
+	if err := os.WriteFile(cert, []byte("not a cert"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Parse(baseArgs(t, "--clickhouse-cert-file="+cert))
+	if err == nil {
+		t.Fatal("a cert without a key should be rejected")
 	}
 }
 
