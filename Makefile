@@ -7,24 +7,32 @@ LDFLAGS := -s -w \
   -X github.com/kive-sh/kive_node_agent/internal/version.Version=$(VERSION) \
   -X github.com/kive-sh/kive_node_agent/internal/version.Commit=$(COMMIT)
 
-.PHONY: all build test race vet lint fmt tidy license-check image image-ghcr integration smoke smoke-down test-up test-down test-integration clean
+.PHONY: all build test race vet lint fmt tidy license-check image image-ghcr integration smoke smoke-down test-up test-down test-integration clean generate ensure-bpf
 
 all: vet test build
 
-build:
+# clang and libbpf headers compile the CO-RE object. The Go files are not
+# committed; CI and the image build regenerate them.
+generate:
+	go generate ./internal/topology/bpf/
+
+ensure-bpf:
+	@if [ ! -f internal/topology/bpf/topo_bpfel.go ]; then $(MAKE) generate; fi
+
+build: ensure-bpf
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/kive-node-agent ./cmd/kive-node-agent
 
-test:
+test: ensure-bpf
 	go test ./...
 
 # The pipeline is entirely concurrent, so the race detector is the real gate.
-race:
+race: ensure-bpf
 	go test -race ./...
 
-vet:
+vet: ensure-bpf
 	go vet ./...
 
-lint:
+lint: ensure-bpf
 	golangci-lint run
 
 fmt:

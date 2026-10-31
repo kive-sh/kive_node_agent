@@ -52,6 +52,11 @@ func PipelineMetricNames() []string {
 		"kive_node_agent_wal_errors_total",
 		"kive_node_agent_build_info",
 		"kive_node_agent_own_log_records_dropped_total",
+		"kive_node_agent_topology_up",
+		"kive_node_agent_topology_processes",
+		"kive_node_agent_topology_connections",
+		"kive_node_agent_topology_ring_drops",
+		"kive_node_agent_topology_insert_errors",
 		"kive_log_errors_total",
 	}
 }

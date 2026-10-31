@@ -31,6 +31,7 @@ import (
 	"github.com/kive-sh/kive_node_agent/internal/metrics"
 	"github.com/kive-sh/kive_node_agent/internal/nodemetrics"
 	"github.com/kive-sh/kive_node_agent/internal/status"
+	"github.com/kive-sh/kive_node_agent/internal/topology"
 	"github.com/kive-sh/kive_node_agent/internal/version"
 	"github.com/kive-sh/kive_node_agent/internal/wal"
 )
@@ -71,12 +72,15 @@ func run(args []string) error {
 		"client_address", cfg.ClientAddress,
 		"wal_dir", cfg.WALDir,
 		"wal_max_mb", cfg.WALMaxMB,
-		"worst_case_buffer_mb", cfg.WorstCaseBufferBytes()/(1024*1024),
+		"worst_case_buffer_mb", accountedBytes(cfg)/(1024*1024),
 		"node_metrics", cfg.NodeMetrics,
 		"proc_root", cfg.ProcRoot,
 		"container_metrics", cfg.ContainerMetrics,
 		"cgroupfs_root", cfg.CgroupfsRoot,
 		"metrics_interval", cfg.MetricsInterval,
+		"topology", cfg.Topology,
+		"topology_interval", cfg.TopologyInterval,
+		"topology_skip", cfg.TopologySkip,
 	)
 	warnIfBuffersExceedBudget(cfg, log)
 
@@ -236,7 +240,51 @@ func run(args []string) error {
 	if err := chschema.Ensure(startupCtx, conn, chCfg); err != nil {
 		return err
 	}
-	log.Info("clickhouse schema ready", "table", chCfg.QualifiedTable(), "created", cfg.CreateSchema)
+	// Process and connection tables exist whether or not --topology is on.
+	// The flag only starts the collector.
+	if err := chschema.EnsureTopology(startupCtx, conn, chCfg); err != nil {
+		return err
+	}
+	log.Info("clickhouse schema ready",
+		"table", chCfg.QualifiedTable(),
+		"processes", chCfg.ProcessesTable(),
+		"connections", chCfg.ConnectionsTable(),
+		"created", cfg.CreateSchema,
+	)
+
+	var topo *topology.Collector
+	if cfg.Topology {
+		if topo, err = topology.Start(startupCtx, topology.Options{
+			Docker:     docker,
+			Conn:       conn,
+			Allowlist:  cfg.Allowlist,
+			ProcRoot:   cfg.ProcRoot,
+			CgroupRoot: cfg.CgroupfsRoot,
+			Interval:   cfg.TopologyInterval,
+			Resync:     cfg.ResyncInterval,
+			Timeout:    cfg.CHTimeout,
+			Database:   cfg.Database,
+			Host:       cfg.HostName,
+			SourceIP:   cfg.ClientAddress,
+			MaxLabel:   cfg.MaxLabelLength,
+			Metrics:    m,
+			Log:        log,
+		}); err != nil {
+			log.Warn("topology disabled", "error", err)
+			m.TopologyUp.Set(0)
+			topo = nil
+		} else {
+			m.TopologyUp.Set(1)
+			defer topo.Close()
+		}
+	} else {
+		m.TopologyUp.Set(0)
+		if cfg.TopologySkip != "" {
+			log.Info("topology disabled", "reason", cfg.TopologySkip)
+		} else {
+			log.Info("topology disabled")
+		}
+	}
 
 	writer := chwriter.New(conn, chwriter.Config{
 		Table:        chCfg.QualifiedTable(),
@@ -298,6 +346,15 @@ func run(args []string) error {
 		flushCursors(readCtx, cursors, spool, cfg.CursorFlushInterval, m, log)
 	}()
 
+	var topoDone chan struct{}
+	if topo != nil {
+		topoDone = make(chan struct{})
+		go func() {
+			defer close(topoDone)
+			topo.Run(readCtx)
+		}()
+	}
+
 	statusSrv.SetReady(true)
 	log.Info("agent ready", "listen", cfg.Listen)
 
@@ -313,6 +370,7 @@ func run(args []string) error {
 		supervisorDone: supervisorDone,
 		writerDone:     writerDone,
 		flusherDone:    flusherDone,
+		topoDone:       topoDone,
 		timeout:        cfg.ShutdownTimeout,
 		metrics:        m,
 		log:            log,
@@ -326,6 +384,7 @@ type shutdownParams struct {
 	cursors                                 *cursor.Store
 	stopReading, stopWriting                context.CancelFunc
 	supervisorDone, writerDone, flusherDone <-chan struct{}
+	topoDone                                <-chan struct{}
 	timeout                                 time.Duration
 	metrics                                 *metrics.Metrics
 	log                                     *slog.Logger
@@ -340,6 +399,13 @@ type shutdownParams struct {
 // merely queued.
 func shutdown(p shutdownParams) {
 	p.stopReading()
+	if p.topoDone != nil {
+		select {
+		case <-p.topoDone:
+		case <-time.After(p.timeout):
+			p.log.Warn("topology flush did not finish within the shutdown timeout")
+		}
+	}
 	<-p.flusherDone
 
 	// Stage one: no more lines are produced.
@@ -412,7 +478,7 @@ func warnIfBuffersExceedBudget(cfg *config.Config, log *slog.Logger) {
 	if cfg.MemoryLimitMB <= 0 {
 		return
 	}
-	worst := cfg.WorstCaseBufferBytes()
+	worst := accountedBytes(cfg)
 	budget := int64(cfg.MemoryLimitMB) * 1024 * 1024
 	if worst <= budget {
 		return
@@ -431,6 +497,14 @@ func warnIfBuffersExceedBudget(cfg *config.Config, log *slog.Logger) {
 // The compose file sets GOMEMLIMIT explicitly; this is the safety net for when
 // it does not. Without it the Go heap grows until the cgroup OOM killer fires,
 // which takes the agent down hard and loses whatever was queued.
+func accountedBytes(cfg *config.Config) int64 {
+	n := cfg.WorstCaseBufferBytes()
+	if cfg.Topology {
+		n += topology.MapBudgetBytes
+	}
+	return n
+}
+
 func applyMemoryLimit(cfg *config.Config, log *slog.Logger) {
 	if _, set := os.LookupEnv("GOMEMLIMIT"); set {
 		log.Debug("GOMEMLIMIT set by the environment", "value", os.Getenv("GOMEMLIMIT"))

@@ -474,3 +474,29 @@ func TestMultilineMustBeOnOrOff(t *testing.T) {
 		t.Errorf("error should name multiline, got: %v", err)
 	}
 }
+
+func TestTopologyDefaultsFollowTheMemoryBudget(t *testing.T) {
+	cfg, err := Parse(baseArgs(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TopologyInterval != 30*time.Second {
+		t.Fatalf("interval = %s, want 30s", cfg.TopologyInterval)
+	}
+	if cfg.MemoryLimitMB >= topologyMinMemoryMB {
+		if !cfg.Topology {
+			t.Fatal("topology should default on when the cgroup limit allows it")
+		}
+		return
+	}
+	if cfg.Topology || cfg.TopologySkip == "" {
+		t.Fatalf("low memory should disable topology, skip=%q enabled=%v", cfg.TopologySkip, cfg.Topology)
+	}
+}
+
+func TestTopologyIntervalMustBePositive(t *testing.T) {
+	_, err := Parse(baseArgs(t, "--topology-interval=0"))
+	if err == nil || !strings.Contains(err.Error(), "topology-interval") {
+		t.Fatalf("err = %v", err)
+	}
+}

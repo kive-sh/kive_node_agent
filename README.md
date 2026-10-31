@@ -15,6 +15,7 @@ the same `/metrics` endpoint.
 | **Logs** | Docker Engine API → `kive.logs` in ClickHouse (Observe contract) | on |
 | **Host metrics** | `node_resources_*` from worker procfs | on (`--node-metrics`) |
 | **Container metrics** | `container_resources_*` from cgroupfs | on (`--container-metrics`) |
+| **Process topology** | CO-RE eBPF → `kive.processes` and `kive.connections` | on (`--topology`) |
 | **Health** | `/healthz` and `/metrics` on `--listen` | `:8080` |
 
 ```mermaid
@@ -173,6 +174,8 @@ exit.
 | `--container-metrics` | `CONTAINER_METRICS` | `true` | expose `container_resources_*` for allowlisted containers |
 | `--cgroupfs-root` | `CGROUPFS_ROOT` | `/sys/fs/cgroup` | cgroupfs root; use `/host/sys/fs/cgroup` with a bind mount |
 | `--metrics-interval` | `METRICS_INTERVAL` | `5s` | background sampling interval for host and container resource metrics |
+| `--topology` | `TOPOLOGY` | `true` | `--topology=false` turns collection off. `kive.processes` and `kive.connections` are created either way. Collection also stays off below a 192 MB cgroup limit |
+| `--topology-interval` | `TOPOLOGY_INTERVAL` | `30s` | snapshot interval; a tick with no change writes nothing |
 
 Connections use the worker IP with `ServerName` unset, because kive issues
 certificates carrying IP SANs.
@@ -220,7 +223,13 @@ than its budget allows and you are not seeing all of it.
 Gauges: `tails`, `containers_unsupported`, `catchup`, `write_queue_length`,
 `write_queue_capacity`, `write_queue_blocked`, `write_stalled_seconds`,
 `cursors`, `docker_up`, `clickhouse_up`, `wal_bytes`, `wal_capacity_bytes`,
-`wal_records`, `wal_full`, `build_info`, `node_metrics_up`, `container_metrics_up`.
+`wal_records`, `wal_full`, `build_info`, `node_metrics_up`, `container_metrics_up`,
+`topology_up`, `topology_processes`, `topology_connections`, `topology_ring_drops`,
+`topology_insert_errors`.
+
+`topology_*` has no per-pid series. `topology_up` is 0 when eBPF did not load
+or the cgroup limit is under 192 MB. Logs and `container_resources_*` keep
+running in that case.
 
 Histogram: `write_duration_seconds`.
 
@@ -360,11 +369,49 @@ MB budget:
 | WAL spool | `--wal-max-mb` (default 512), LZ4-compressed under `/data/wal` |
 | Max line | 16 KiB, truncated and counted |
 | ClickHouse connections | 2, LZ4 on the wire |
+| Topology maps | fixed: 4096 processes, 8192 flows, 4096 NAT entries, 2048 closed flows, 256 KiB ring |
 
 Queue, rate-limit and max-tail defaults are derived from the detected cgroup
 limit, so shrinking `mem_limit` shrinks the buffers with it. If `GOMEMLIMIT` is
 not set in the environment, the agent derives one rather than letting the heap
-grow until the OOM killer fires.
+grow until the OOM killer fires. The startup log adds the fixed topology map
+budget to `worst_case_buffer_mb`. Below 192 MB, `--topology` stays off so the
+log buffers keep that budget.
+
+## Process and connection map
+
+`--topology` (default on) loads a CO-RE eBPF program against host
+`/sys/kernel/btf/vmlinux`. `--topology=false` leaves the collector off.
+The agent still creates `kive.processes` and `kive.connections` on startup,
+alongside `kive.logs`. The collector records exec and exit, TCP connect and accept,
+and NAT tuple rewrites for containers matching `--container-allowlist`. The
+kernel drops every other cgroup after one map lookup. Userspace stamps
+`kive.bucket`, `kive.job`, and `kive.allocation` from the Docker labels the
+log path already reads, and inserts a snapshot on the same HTTPS ClickHouse
+connection logs use. Topology does not enter the log queue, the cursor, or
+the WAL. A failed insert is counted in `topology_insert_errors` and dropped;
+the next tick sends a fresh snapshot.
+
+Both MergeTree tables are created on every start, including when collection is off. They share `--clickhouse-ttl`:
+
+- `kive.processes` — one row per live allowlisted process. `PID` 0 is an
+  empty-sample marker so `max(Timestamp)` still moves when a worker has no
+  processes. Queries should ignore `PID` 0.
+- `kive.connections` — one TCP row, client to server. An incoming flow from
+  off this worker leaves the source process columns empty. An outgoing flow
+  leaves the destination process columns empty. Both sides are filled when
+  both processes are allowlisted on this worker. A flow seen from both ends
+  is stored once.
+
+The latest sample for a worker is `max(Timestamp)`. A tick with no change
+writes nothing. If the program cannot load, the agent logs the error, sets
+`topology_up` to 0, and keeps shipping logs.
+
+The loader needs `CAP_BPF`, `CAP_PERFMON`, `CAP_NET_ADMIN`, and
+`CAP_SYS_RESOURCE`, a read-only mount of host `/sys/kernel/btf`, and a kernel
+with BTF and fentry (5.8+). On Fedora the container SELinux type is `spc_t`.
+The object is compiled at build time with clang; the shipped binary stays
+`CGO_ENABLED=0`.
 
 ## Observe contract
 
@@ -400,6 +447,7 @@ not retry them forever. They are counted in `containers_unsupported`.
 ## Develop
 
 ```sh
+make generate          # needs clang, llvm, and libbpf headers; output is not committed
 make vet test lint     # unit tests, fake Docker daemon, in-process end to end
 make race              # the real gate: the pipeline is entirely concurrent
 make build

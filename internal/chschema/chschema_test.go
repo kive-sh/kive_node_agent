@@ -114,6 +114,41 @@ func TestLogsDDLHonoursCustomNames(t *testing.T) {
 	}
 }
 
+func TestTopologyDDLCarriesProcessAndConnectionColumns(t *testing.T) {
+	cfg := testConfig()
+	cfg.TTL = time.Hour
+	procs := ProcessesDDL(cfg)
+	conns := ConnectionsDDL(cfg)
+	for _, column := range []string{
+		"`Timestamp` DateTime64(9)",
+		"`Bucket` LowCardinality(String)",
+		"`Container` LowCardinality(String)",
+		"`CgroupID` UInt64",
+		"`PID` UInt32",
+		"`PPID` UInt32",
+		"`Comm` LowCardinality(String)",
+		"CREATE TABLE IF NOT EXISTS `kive`.`processes`",
+		"TTL toDateTime(Timestamp) + toIntervalSecond(3600)",
+	} {
+		if !strings.Contains(procs, column) {
+			t.Errorf("processes DDL is missing %q", column)
+		}
+	}
+	for _, column := range []string{
+		"CREATE TABLE IF NOT EXISTS `kive`.`connections`",
+		"`SrcPID` UInt32",
+		"`DstPID` UInt32",
+		"`SrcIP` String",
+		"`DstPort` UInt16",
+		"`Proto` LowCardinality(String)",
+		"`Host` LowCardinality(String)",
+	} {
+		if !strings.Contains(conns, column) {
+			t.Errorf("connections DDL is missing %q", column)
+		}
+	}
+}
+
 // Verification exists to fail closed. Writing into a table that merely shares a
 // name produces rows Observe cannot query, which is far harder to notice.
 func TestRequiredColumnAcceptance(t *testing.T) {

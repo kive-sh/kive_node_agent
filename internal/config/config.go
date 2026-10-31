@@ -83,6 +83,12 @@ type Config struct {
 	// sampled off the /metrics request path.
 	MetricsInterval time.Duration
 
+	// Topology enables the eBPF process and connection map. It is turned off
+	// when the cgroup limit is below topologyMinMemoryMB.
+	Topology         bool
+	TopologyInterval time.Duration
+	TopologySkip     string
+
 	// MemoryLimitMB is the detected cgroup budget that derived defaults came
 	// from. Reported at startup so an operator can see what the agent sized
 	// itself against.
@@ -146,6 +152,9 @@ func Parse(args []string) (*Config, error) {
 		containerMetrics = fs.Bool("container-metrics", true, "Expose container_resources_* metrics from cgroupfs")
 		cgroupfsRoot     = fs.String("cgroupfs-root", "/sys/fs/cgroup", "Cgroupfs root (use /host/sys/fs/cgroup with a bind mount)")
 		metricsInterval  = fs.Duration("metrics-interval", 5*time.Second, "Background sampling interval for node and container resource metrics")
+
+		topology         = fs.Bool("topology", true, "Record process membership and TCP connections for allowlisted containers; kive.processes and kive.connections are created either way")
+		topologyInterval = fs.Duration("topology-interval", 30*time.Second, "How often a changed process and connection snapshot is inserted")
 	)
 
 	if err := fs.Parse(args); err != nil {
@@ -174,6 +183,8 @@ func Parse(args []string) (*Config, error) {
 		"cgroupfs-root":            "CGROUPFS_ROOT",
 		"metrics-interval":         "METRICS_INTERVAL",
 		"multiline":                "MULTILINE",
+		"topology":                 "TOPOLOGY",
+		"topology-interval":        "TOPOLOGY_INTERVAL",
 	}); err != nil {
 		return nil, err
 	}
@@ -220,6 +231,8 @@ func Parse(args []string) (*Config, error) {
 		ContainerMetrics:    *containerMetrics,
 		CgroupfsRoot:        strings.TrimSpace(*cgroupfsRoot),
 		MetricsInterval:     *metricsInterval,
+		Topology:            *topology,
+		TopologyInterval:    *topologyInterval,
 		MemoryLimitMB:       memMB,
 	}
 
@@ -277,6 +290,13 @@ func (c *Config) finalize() error {
 	}
 	if c.MetricsInterval <= 0 {
 		return errors.New("--metrics-interval must be positive")
+	}
+	if c.TopologyInterval <= 0 {
+		return errors.New("--topology-interval must be positive")
+	}
+	if c.Topology && c.MemoryLimitMB < topologyMinMemoryMB {
+		c.Topology = false
+		c.TopologySkip = "cgroup memory limit is below 192 MB"
 	}
 	if c.Listen == "" {
 		return errors.New("--listen must not be empty")
@@ -341,6 +361,10 @@ func (c *Config) finalize() error {
 	}
 	return nil
 }
+
+// topologyMinMemoryMB is the cgroup budget below which the process map stays
+// off so log buffers keep the memory.
+const topologyMinMemoryMB = 192
 
 // identifier restricts database and table names to characters that are safe to
 // interpolate into DDL. ClickHouse has no placeholder syntax for identifiers,

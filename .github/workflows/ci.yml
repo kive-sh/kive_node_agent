@@ -24,6 +24,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Install BPF toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev
+
+      - name: Generate eBPF
+        run: make generate
+
       - name: Verify module files
         run: |
           go mod tidy
@@ -51,6 +57,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Install BPF toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm libbpf-dev
+
+      - name: Generate eBPF
+        run: make generate
 
       - uses: golangci/golangci-lint-action@v9
         with:

@@ -66,6 +66,13 @@ type Metrics struct {
 
 	// LogErrors counts error-severity lines by bucket and job.
 	LogErrors *prometheus.CounterVec
+
+	// Topology gauges describe the process map without a series per process.
+	TopologyUp        prometheus.Gauge
+	TopologyProcesses prometheus.Gauge
+	TopologyConns     prometheus.Gauge
+	TopologyRingDrops prometheus.Gauge
+	TopologyInsertErr prometheus.Gauge
 }
 
 // New builds the registry and registers every collector, including the Go and
@@ -127,6 +134,12 @@ func New() *Metrics {
 	m.WalRecordsReplayed = counter("wal_records_replayed_total", "Log lines replayed from the WAL into ClickHouse.")
 	m.WalErrors = counter("wal_errors_total", "WAL persistence or recovery failures.")
 
+	m.TopologyUp = gauge("topology_up", "1 when the eBPF process and connection map is loaded.")
+	m.TopologyProcesses = gauge("topology_processes", "Allowlisted processes currently tracked.")
+	m.TopologyConns = gauge("topology_connections", "TCP flows currently tracked.")
+	m.TopologyRingDrops = gauge("topology_ring_drops", "BPF ring and map events dropped because a fixed cap was full.")
+	m.TopologyInsertErr = gauge("topology_insert_errors", "Topology snapshot inserts that failed and were dropped.")
+
 	m.LogErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "kive_log_errors_total",
 		Help: "Error-level log records per source bucket and kive job.",
@@ -147,6 +160,7 @@ func New() *Metrics {
 		m.WriteStalled, m.Cursors, m.DockerUp, m.ClickHouseUp,
 		m.WalBytes, m.WalCapacityBytes, m.WalRecords, m.WalFull,
 		m.WalRecordsWritten, m.WalRecordsReplayed, m.WalErrors,
+		m.TopologyUp, m.TopologyProcesses, m.TopologyConns, m.TopologyRingDrops, m.TopologyInsertErr,
 		m.LogErrors, buildInfo,
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),

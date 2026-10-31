@@ -19,6 +19,9 @@ linters:
         - name: exported
           disabled: true
   exclusions:
+    generated: lax
+    paths:
+      - internal/topology/bpf/topo_bpf
     rules:
       # Metric writes, Close on a drained reader, and best-effort fsync all
       # return errors that are deliberately ignored at the call site.
@@ -28,3 +31,7 @@ linters:
 formatters:
   enable:
     - gofmt
+  exclusions:
+    generated: lax
+    paths:
+      - internal/topology/bpf/topo_bpf

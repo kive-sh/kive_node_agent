@@ -4,3 +4,5 @@
 /secrets/
 *.tmp
 .cursors-*.tmp
+/internal/topology/bpf/topo_bpf*.go
+/internal/topology/bpf/topo_bpf*.o

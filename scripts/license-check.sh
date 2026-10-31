@@ -41,7 +41,8 @@ for file in \
 	test/smoke/smoke.sh \
 	test/smoke/spewer.sh \
 	README.md \
-	scripts/license-check.sh
+	scripts/license-check.sh \
+	scripts/stamp-bpf.sh
 do
 	if [ -f "$file" ]; then
 		check_file "$file"
