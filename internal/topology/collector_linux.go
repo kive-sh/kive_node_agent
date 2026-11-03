@@ -82,7 +82,7 @@ func Start(ctx context.Context, opts Options) (*Collector, error) {
 		c.log.Warn("topology seed failed; retrying on the resync interval", "error", err)
 	}
 	if err := prog.Attach(); err != nil {
-		prog.Close()
+		_ = prog.Close()
 		return nil, err
 	}
 	if !prog.NAT {

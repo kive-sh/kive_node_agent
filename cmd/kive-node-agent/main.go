@@ -275,7 +275,7 @@ func run(args []string) error {
 			topo = nil
 		} else {
 			m.TopologyUp.Set(1)
-			defer topo.Close()
+			defer func() { _ = topo.Close() }()
 		}
 	} else {
 		m.TopologyUp.Set(0)
