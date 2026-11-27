@@ -109,6 +109,31 @@ the address ClickHouse and Prometheus actually reach, and so
 Taskstats (CPU and block I/O delay) needs `user: "0:0"`. No `privileged: true`
 is required.
 
+### Rootless Podman (manual compose)
+
+Point the Docker socket at the user API, run as the deploy user, and disable
+topology (eBPF needs host capabilities). Taskstats delays stay off without host
+root.
+
+```yaml
+services:
+  kive_node_agent:
+    image: ghcr.io/kive-sh/kive_node_agent:latest
+    network_mode: host
+    pid: host
+    user: "1000:1000"
+    environment:
+      GOMEMLIMIT: 204MiB
+      TOPOLOGY: "false"
+    volumes:
+      - /run/user/1000/podman/podman.sock:/var/run/docker.sock:ro
+      - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
+```
+
+If `pid: host` is unavailable, bind-mount host `/proc` at `/host/proc` and set
+`--proc-root=/host/proc`. Expect `topology_up` 0 and no
+`container_resources_*_delay_seconds_total`.
+
 ## Prove it
 
 **Readiness.** `GET /healthz` on `--listen` (default `0.0.0.0:8080`) returns
